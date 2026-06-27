@@ -1,0 +1,63 @@
+[workspace]
+members = [
+    "crates/kboop-cli",
+    "crates/kboop-common",
+    "crates/kboop-init",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+anyhow = "1.0.100"
+clap = { version = "4.5.21", features = ["derive", "env"] }
+gibblox-core = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-file = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+fastboop-core = { git = "https://github.com/samcday/fastboop.git", rev = "4ac8521e891871f5999e211df0e31efa046c834b" }
+fastboop-environment-std = { git = "https://github.com/samcday/fastboop.git", rev = "4ac8521e891871f5999e211df0e31efa046c834b" }
+fastboop-fastboot-rusb = { git = "https://github.com/samcday/fastboop.git", rev = "4ac8521e891871f5999e211df0e31efa046c834b" }
+kboop-common = { path = "crates/kboop-common" }
+libc = "0.2.177"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+smoo-gadget-app = { git = "https://github.com/samcday/smoo.git", rev = "3fdcc7b9fa1585d3a725e20bb777113b302ed5eb" }
+tokio = "1.48.0"
+tokio-util = "0.7.17"
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
+
+[patch.crates-io]
+gibblox-android-sparse = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-blockreader-messageport = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-cache = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-cache-store-opfs = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-cache-store-std = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-casync = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-casync-std = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-casync-web = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-core = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-ext4 = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-file = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-http = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-mbr = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-optimizer = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-pipeline = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-schema = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-tar = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-web-worker = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-xz = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gibblox-zip = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gobblytes-core = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gobblytes-erofs = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gobblytes-fat = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+smoo-gadget-app = { git = "https://github.com/samcday/smoo.git", rev = "3fdcc7b9fa1585d3a725e20bb777113b302ed5eb" }
+smoo-gadget-core = { git = "https://github.com/samcday/smoo.git", rev = "3fdcc7b9fa1585d3a725e20bb777113b302ed5eb" }
+smoo-gadget-ublk = { git = "https://github.com/samcday/smoo.git", rev = "3fdcc7b9fa1585d3a725e20bb777113b302ed5eb" }
+smoo-host-core = { git = "https://github.com/samcday/smoo.git", rev = "3fdcc7b9fa1585d3a725e20bb777113b302ed5eb" }
+smoo-host-session = { git = "https://github.com/samcday/smoo.git", rev = "3fdcc7b9fa1585d3a725e20bb777113b302ed5eb" }
+smoo-host-transport-rusb = { git = "https://github.com/samcday/smoo.git", rev = "3fdcc7b9fa1585d3a725e20bb777113b302ed5eb" }
+smoo-host-webusb = { git = "https://github.com/samcday/smoo.git", rev = "3fdcc7b9fa1585d3a725e20bb777113b302ed5eb" }
+smoo-proto = { git = "https://github.com/samcday/smoo.git", rev = "3fdcc7b9fa1585d3a725e20bb777113b302ed5eb" }

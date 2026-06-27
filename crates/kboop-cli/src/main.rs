@@ -1,0 +1,1295 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs as unix_fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use clap::Parser;
+use fastboop_core::fastboot::{FastbootSession, profile_matches_vid_pid};
+use fastboop_core::{
+    BootImageBuilder, BootImageComponents, DeviceEvent, DeviceHandle as _, DeviceProfile,
+    DeviceWatcher as _, FastbootBoot, profile_filters,
+};
+use fastboop_environment_std::{
+    NativeSmooExport, SmooHostEvent, SmooHostOptions, channel_matching_pool, resolve_devpro_dirs,
+    resolve_profile_in_pool, run_native_smoo_host_exports,
+};
+use fastboop_fastboot_rusb::{DeviceWatcher, FastbootRusb, RusbDeviceHandle};
+use gibblox_core::{BlockReader, block_identity_string};
+use gibblox_file::FileReader;
+use kboop_common::{
+    INIT_CONFIG_PATH, InitConfig, MODULE_LOAD_PLAN_PATH, MODULES_EXPORT_ID, ROOTFS_EXPORT_ID,
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, info, warn};
+
+const DEFAULT_ARCH: &str = "arm64";
+const DEFAULT_DEVICE_PROFILE: &str = "oneplus-fajita";
+const DEFAULT_BLOCK_SIZE: u32 = 4096;
+const INIT_TARGET: &str = "aarch64-unknown-linux-musl";
+const INIT_PACKAGE: &str = "kboop-init";
+const INIT_BINARY: &str = "kboop-init";
+const EARLY_MODULES: &[&str] = &[
+    "configfs",
+    "libcomposite",
+    "usb_f_fs",
+    "ublk_drv",
+    "erofs",
+    "overlay",
+];
+
+const REQUIRED_KCONFIGS: &[KconfigRequirement] = &[
+    KconfigRequirement::enabled("MODULES", "kboop needs initrd module loading"),
+    KconfigRequirement::enabled("DEVTMPFS", "kboop-init mounts devtmpfs"),
+    KconfigRequirement::enabled(
+        "TMPFS",
+        "kboop-init uses tmpfs for /run and overlay upperdir",
+    ),
+    KconfigRequirement::enabled("CONFIGFS_FS", "smoo configures USB gadget configfs"),
+    KconfigRequirement::enabled("USB_GADGET", "smoo exposes a USB gadget"),
+    KconfigRequirement::enabled("USB_CONFIGFS", "smoo configures the gadget via configfs"),
+    KconfigRequirement::enabled("USB_CONFIGFS_F_FS", "smoo uses FunctionFS through configfs"),
+    KconfigRequirement::module("USB_LIBCOMPOSITE", "smoo needs libcomposite"),
+    KconfigRequirement::module("USB_F_FS", "smoo needs the FunctionFS function"),
+    KconfigRequirement::enabled("IO_URING", "ublk depends on io_uring"),
+    KconfigRequirement::module("BLK_DEV_UBLK", "smoo exports block devices through ublk"),
+    KconfigRequirement::module("EROFS_FS", "kboop mounts rootfs and modules as EROFS"),
+    KconfigRequirement::enabled("EROFS_FS_ZIP", "compressed EROFS rootfs images must mount"),
+    KconfigRequirement::module("OVERLAY_FS", "kboop overlays a tmpfs upper over rootfs"),
+];
+
+#[derive(Debug, Parser)]
+#[command(name = "kboop", version)]
+struct Args {
+    /// Kernel-less EROFS rootfs image to serve as the final userspace.
+    #[arg(long, value_name = "PATH")]
+    rootfs: PathBuf,
+    /// Kernel tree to build. Defaults to the current directory.
+    #[arg(long, default_value = ".", value_name = "PATH")]
+    kernel_tree: PathBuf,
+    /// Kbuild output directory. Defaults to KBUILD_OUTPUT/O if set, otherwise in-tree.
+    #[arg(long, short = 'O', env = "KBUILD_OUTPUT", value_name = "PATH")]
+    build_dir: Option<PathBuf>,
+    /// fastboop device profile id.
+    #[arg(long, default_value = DEFAULT_DEVICE_PROFILE)]
+    device_profile: String,
+    /// Kernel ARCH value.
+    #[arg(long, default_value = DEFAULT_ARCH)]
+    arch: String,
+    /// Working/cache directory for generated modules, initrd, and boot image.
+    #[arg(long, value_name = "PATH")]
+    work_dir: Option<PathBuf>,
+    /// Number of jobs for the kernel build.
+    #[arg(short = 'j', long)]
+    jobs: Option<usize>,
+    /// Skip `make Image.gz dtbs modules` and use existing build artifacts.
+    #[arg(long)]
+    no_build: bool,
+    /// Use an existing kboop-init binary instead of building one.
+    #[arg(long, value_name = "PATH")]
+    init: Option<PathBuf>,
+    /// Write boot.img here. Defaults to <work-dir>/boot.img.
+    #[arg(long, value_name = "PATH")]
+    boot_image: Option<PathBuf>,
+    /// Prepare artifacts but do not invoke fastboot or smoo hosting.
+    #[arg(long)]
+    no_boot: bool,
+    /// Wait up to N seconds for fastboot device detection (0 = forever).
+    #[arg(long, default_value_t = 0)]
+    wait: u64,
+    /// Expose smoo host Prometheus metrics on this TCP port (0 disables).
+    #[arg(long, default_value_t = 0)]
+    smoo_metrics_port: u16,
+    /// Number of smoo/ublk queues.
+    #[arg(long, default_value_t = 1)]
+    smoo_queue_count: u16,
+    /// Depth of each smoo/ublk queue.
+    #[arg(long, default_value_t = 16)]
+    smoo_queue_depth: u16,
+    /// Maximum per-I/O size advertised by smoo.
+    #[arg(long, default_value_t = 1024 * 1024)]
+    smoo_max_io_bytes: usize,
+}
+
+struct PreparedKboop {
+    rootfs: PathBuf,
+    modules_image: PathBuf,
+    boot_image: PathBuf,
+}
+
+struct KernelArtifacts {
+    image: PathBuf,
+    dtb: PathBuf,
+    release: String,
+    installed_modules: PathBuf,
+}
+
+#[derive(Default)]
+struct ModuleMetadata {
+    deps: BTreeMap<String, Vec<String>>,
+    paths: BTreeMap<String, String>,
+    builtin: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KconfigValue {
+    Enabled,
+    Module,
+    Disabled,
+    Unset,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum KconfigDesired {
+    Enabled,
+    Module,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KconfigRequirement {
+    symbol: &'static str,
+    desired: KconfigDesired,
+    reason: &'static str,
+}
+
+impl KconfigRequirement {
+    const fn enabled(symbol: &'static str, reason: &'static str) -> Self {
+        Self {
+            symbol,
+            desired: KconfigDesired::Enabled,
+            reason,
+        }
+    }
+
+    const fn module(symbol: &'static str, reason: &'static str) -> Self {
+        Self {
+            symbol,
+            desired: KconfigDesired::Module,
+            reason,
+        }
+    }
+
+    fn desired_flag(self) -> &'static str {
+        match self.desired {
+            KconfigDesired::Enabled => "--enable",
+            KconfigDesired::Module => "--module",
+        }
+    }
+
+    fn desired_label(self) -> &'static str {
+        match self.desired {
+            KconfigDesired::Enabled => "y",
+            KconfigDesired::Module => "m",
+        }
+    }
+
+    fn is_satisfied_by(self, value: KconfigValue) -> bool {
+        match self.desired {
+            KconfigDesired::Enabled => value == KconfigValue::Enabled,
+            KconfigDesired::Module => {
+                value == KconfigValue::Enabled || value == KconfigValue::Module
+            }
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    let args = Args::parse();
+    let prepared = prepare(&args).await?;
+    if args.no_boot {
+        info!(boot_image = %prepared.boot_image.display(), "prepared kboop boot image");
+        return Ok(());
+    }
+
+    let profile = load_device_profile(&args.device_profile)?;
+    fastboot_boot(
+        &profile,
+        &prepared.boot_image,
+        Duration::from_secs(args.wait),
+    )
+    .await
+    .context("fastboot boot")?;
+    serve_runtime(&args, &prepared).await
+}
+
+async fn prepare(args: &Args) -> Result<PreparedKboop> {
+    let rootfs = canonical_file(&args.rootfs, "rootfs image")?;
+    ensure_aligned_file(&rootfs, DEFAULT_BLOCK_SIZE).context("validate rootfs image")?;
+
+    let kernel_tree = canonical_dir(&args.kernel_tree, "kernel tree")?;
+    ensure!(
+        kernel_tree.join("Makefile").is_file(),
+        "missing kernel Makefile"
+    );
+    let build_dir = resolve_build_dir(&kernel_tree, args.build_dir.as_deref())?;
+    let build_root = build_dir.as_deref().unwrap_or(kernel_tree.as_path());
+    let work_dir = resolve_work_dir(build_root, args.work_dir.as_deref())?;
+    fs::create_dir_all(&work_dir).with_context(|| format!("create {}", work_dir.display()))?;
+
+    let profile = load_device_profile(&args.device_profile)?;
+    let artifacts = prepare_kernel_artifacts(
+        args,
+        &kernel_tree,
+        build_dir.as_deref(),
+        &work_dir,
+        &profile,
+    )?;
+    let modules_image = build_modules_image(&work_dir, &artifacts)?;
+    let init_binary = match args.init.as_deref() {
+        Some(path) => canonical_file(path, "kboop-init binary")?,
+        None => build_kboop_init()?,
+    };
+    let initrd = build_initrd(args, &profile, &artifacts, &init_binary)?;
+    let boot_image = args
+        .boot_image
+        .clone()
+        .unwrap_or_else(|| work_dir.join("boot.img"));
+    write_boot_image(&profile, &artifacts, initrd, &boot_image)?;
+    Ok(PreparedKboop {
+        rootfs,
+        modules_image,
+        boot_image,
+    })
+}
+
+fn load_device_profile(requested: &str) -> Result<DeviceProfile> {
+    let devpro_dirs = resolve_devpro_dirs()?;
+    let pool = channel_matching_pool(&[], &devpro_dirs)?;
+    resolve_profile_in_pool(&pool, &devpro_dirs, requested)
+}
+
+fn prepare_kernel_artifacts(
+    args: &Args,
+    kernel_tree: &Path,
+    build_dir: Option<&Path>,
+    work_dir: &Path,
+    profile: &DeviceProfile,
+) -> Result<KernelArtifacts> {
+    let dtb_target = format!("{}.dtb", profile.devicetree_name.trim_start_matches('/'));
+    let build_root = build_dir.unwrap_or(kernel_tree);
+    let config_changed = repair_kernel_config(kernel_tree, build_dir, &args.arch)?;
+    let should_build = !args.no_build || config_changed;
+    if config_changed && args.no_build {
+        warn!("kernel .config was updated for kboop; ignoring --no-build for this run");
+    }
+    if should_build {
+        let mut build = make_command(kernel_tree, build_dir, &args.arch)?;
+        build
+            .arg(format!("-j{}", args.jobs.unwrap_or_else(parallel_jobs)))
+            .arg("Image.gz")
+            .arg(&dtb_target)
+            .arg("modules");
+        run_command(build, "make kernel image, dtb, and modules")?;
+    }
+
+    let release = kernel_release(kernel_tree, build_dir, &args.arch)?;
+    let config_hash = config_fingerprint(build_root)?;
+    let install_root = work_dir.join("modules-install").join(format!(
+        "{}-config-{config_hash}",
+        sanitize_path_component(&release)
+    ));
+    replace_dir(&install_root)?;
+    let mut install = make_command(kernel_tree, build_dir, &args.arch)?;
+    install
+        .arg("modules_install")
+        .arg(format!("INSTALL_MOD_PATH={}", install_root.display()));
+    run_command(install, "make modules_install")?;
+    run_depmod(&install_root, &release)?;
+
+    let image = build_root.join(format!("arch/{}/boot/Image.gz", args.arch));
+    let dtb = build_root
+        .join(format!("arch/{}/boot/dts", args.arch))
+        .join(&dtb_target);
+    ensure_file(&image, "kernel Image.gz")?;
+    ensure_file(&dtb, "kernel dtb")?;
+
+    Ok(KernelArtifacts {
+        image,
+        dtb,
+        release,
+        installed_modules: install_root.join("lib/modules"),
+    })
+}
+
+fn kernel_release(kernel_tree: &Path, build_dir: Option<&Path>, arch: &str) -> Result<String> {
+    let output = make_command(kernel_tree, build_dir, arch)?
+        .arg("-s")
+        .arg("kernelrelease")
+        .output()
+        .context("spawn make kernelrelease")?;
+    if !output.status.success() {
+        bail!("make kernelrelease failed with {}", output.status);
+    }
+    let release = String::from_utf8(output.stdout).context("kernelrelease was not UTF-8")?;
+    let release = release.trim().to_string();
+    ensure!(
+        !release.is_empty(),
+        "make kernelrelease returned an empty release"
+    );
+    Ok(release)
+}
+
+fn repair_kernel_config(kernel_tree: &Path, build_dir: Option<&Path>, arch: &str) -> Result<bool> {
+    let build_root = build_dir.unwrap_or(kernel_tree);
+    let config_path = build_root.join(".config");
+    ensure_file(&config_path, "kernel .config")?;
+
+    let scripts_config = kernel_tree.join("scripts/config");
+    ensure_file(&scripts_config, "kernel scripts/config")?;
+
+    let config = read_kconfig(&config_path)?;
+    let mut requirements = REQUIRED_KCONFIGS.to_vec();
+    if module_compression_enabled(&config) {
+        requirements.push(KconfigRequirement::enabled(
+            "MODULE_DECOMPRESS",
+            "kboop-init loads compressed modules directly with finit_module",
+        ));
+    }
+
+    let mut changed = false;
+    for requirement in &requirements {
+        let current = kconfig_value(&config, requirement.symbol);
+        if requirement.is_satisfied_by(current) {
+            continue;
+        }
+
+        eprintln!(
+            "warning: overriding CONFIG_{} from {} to {} ({})",
+            requirement.symbol,
+            kconfig_value_label(current),
+            requirement.desired_label(),
+            requirement.reason
+        );
+        warn!(
+            symbol = %format!("CONFIG_{}", requirement.symbol),
+            current = %kconfig_value_label(current),
+            desired = %requirement.desired_label(),
+            reason = %requirement.reason,
+            "overriding kernel config for kboop"
+        );
+
+        let mut config_cmd = Command::new(&scripts_config);
+        config_cmd
+            .arg("--file")
+            .arg(&config_path)
+            .arg(requirement.desired_flag())
+            .arg(requirement.symbol);
+        let action = format!(
+            "scripts/config set CONFIG_{}={}",
+            requirement.symbol,
+            requirement.desired_label()
+        );
+        run_command(config_cmd, &action)?;
+        changed = true;
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+
+    let mut olddefconfig = make_command(kernel_tree, build_dir, arch)?;
+    olddefconfig.arg("olddefconfig");
+    run_command(olddefconfig, "make olddefconfig after kboop config repair")?;
+
+    let repaired = read_kconfig(&config_path)?;
+    let mut unsatisfied = Vec::new();
+    for requirement in &requirements {
+        let current = kconfig_value(&repaired, requirement.symbol);
+        if !requirement.is_satisfied_by(current) {
+            unsatisfied.push(format!(
+                "CONFIG_{} is {} after olddefconfig, expected {} ({})",
+                requirement.symbol,
+                kconfig_value_label(current),
+                requirement.desired_label(),
+                requirement.reason
+            ));
+        }
+    }
+    if !unsatisfied.is_empty() {
+        bail!(
+            "kernel config cannot satisfy kboop requirements:\n{}",
+            unsatisfied.join("\n")
+        );
+    }
+
+    Ok(true)
+}
+
+fn module_compression_enabled(values: &BTreeMap<String, KconfigValue>) -> bool {
+    [
+        "MODULE_COMPRESS",
+        "MODULE_COMPRESS_ALL",
+        "MODULE_COMPRESS_GZIP",
+        "MODULE_COMPRESS_XZ",
+        "MODULE_COMPRESS_ZSTD",
+    ]
+    .into_iter()
+    .any(|symbol| kconfig_value(values, symbol) == KconfigValue::Enabled)
+}
+
+fn read_kconfig(path: &Path) -> Result<BTreeMap<String, KconfigValue>> {
+    let data = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let mut values = BTreeMap::new();
+    for line in data.lines() {
+        if let Some(rest) = line.strip_prefix("CONFIG_") {
+            let Some((symbol, value)) = rest.split_once('=') else {
+                continue;
+            };
+            let value = match value {
+                "y" => KconfigValue::Enabled,
+                "m" => KconfigValue::Module,
+                "n" => KconfigValue::Disabled,
+                _ => KconfigValue::Enabled,
+            };
+            values.insert(symbol.to_string(), value);
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("# CONFIG_")
+            && let Some(symbol) = rest.strip_suffix(" is not set")
+        {
+            values.insert(symbol.to_string(), KconfigValue::Disabled);
+        }
+    }
+    Ok(values)
+}
+
+fn kconfig_value(values: &BTreeMap<String, KconfigValue>, symbol: &str) -> KconfigValue {
+    values.get(symbol).copied().unwrap_or(KconfigValue::Unset)
+}
+
+fn kconfig_value_label(value: KconfigValue) -> &'static str {
+    match value {
+        KconfigValue::Enabled => "y",
+        KconfigValue::Module => "m",
+        KconfigValue::Disabled => "n",
+        KconfigValue::Unset => "unset",
+    }
+}
+
+fn config_fingerprint(build_root: &Path) -> Result<String> {
+    let config_path = build_root.join(".config");
+    let data = fs::read(&config_path).with_context(|| format!("read {}", config_path.display()))?;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in data {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+fn sanitize_path_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "unknown".to_string()
+    } else {
+        out
+    }
+}
+
+fn run_depmod(install_root: &Path, release: &str) -> Result<()> {
+    let mut depmod = Command::new("depmod");
+    depmod.arg("-b").arg(install_root).arg(release);
+    run_command(depmod, "depmod installed modules")
+}
+
+fn build_modules_image(work_dir: &Path, artifacts: &KernelArtifacts) -> Result<PathBuf> {
+    let source = artifacts.installed_modules.join(&artifacts.release);
+    ensure!(
+        source.is_dir(),
+        "modules_install did not create {}",
+        source.display()
+    );
+
+    let erofs_root = work_dir.join("modules-erofs-root");
+    replace_dir(&erofs_root)?;
+    let target = erofs_root.join("usr/lib/modules").join(&artifacts.release);
+    copy_tree(&source, &target).with_context(|| {
+        format!(
+            "copy installed modules {} to {}",
+            source.display(),
+            target.display()
+        )
+    })?;
+
+    let image = work_dir.join("modules.ero");
+    match fs::remove_file(&image) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("remove {}", image.display())),
+    }
+    let mut mkfs = Command::new("mkfs.erofs");
+    mkfs.arg("--quiet").arg(&image).arg(&erofs_root);
+    run_command(mkfs, "mkfs.erofs modules image")?;
+    ensure_aligned_file(&image, DEFAULT_BLOCK_SIZE).context("validate modules image")?;
+    Ok(image)
+}
+
+fn build_kboop_init() -> Result<PathBuf> {
+    let workspace = workspace_root()?;
+    let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo")));
+    cargo.current_dir(&workspace).args([
+        "build",
+        "--release",
+        "--target",
+        INIT_TARGET,
+        "-p",
+        INIT_PACKAGE,
+    ]);
+    run_command(cargo, "cargo build kboop-init")?;
+
+    let init = cargo_target_dir(&workspace)
+        .join(INIT_TARGET)
+        .join("release")
+        .join(INIT_BINARY);
+    ensure_file(&init, "kboop-init binary")?;
+    Ok(init)
+}
+
+fn build_initrd(
+    args: &Args,
+    profile: &DeviceProfile,
+    artifacts: &KernelArtifacts,
+    init_binary: &Path,
+) -> Result<Vec<u8>> {
+    let (vendor, product) = profile_fastboot_vid_pid(profile)?;
+    let mut config = InitConfig::new(&artifacts.release, vendor, product);
+    config.smoo_queue_count = args.smoo_queue_count;
+    config.smoo_queue_depth = args.smoo_queue_depth;
+    config.smoo_max_io_bytes = Some(args.smoo_max_io_bytes);
+
+    let modules_root = artifacts.installed_modules.join(&artifacts.release);
+    let metadata = read_module_metadata(&modules_root)?;
+    let module_plan = collect_early_module_plan(&metadata);
+
+    let mut image = CpioImage::new();
+    for dir in [
+        "dev",
+        "etc",
+        "etc/kboop",
+        "lib",
+        "lib/modules",
+        "proc",
+        "run",
+        "sys",
+        "tmp",
+    ] {
+        image.ensure_dir(dir)?;
+    }
+    image.ensure_char_dev("dev/console", 0o600, 5, 1)?;
+    image.ensure_char_dev("dev/kmsg", 0o600, 1, 11)?;
+    image.ensure_char_dev("dev/null", 0o666, 1, 3)?;
+    image.ensure_file_from_path("init", init_binary, 0o755)?;
+    image.ensure_file(
+        INIT_CONFIG_PATH.trim_start_matches('/'),
+        0o644,
+        &serde_json::to_vec_pretty(&config).context("serialize init config")?,
+    )?;
+    add_module_indexes(&mut image, &modules_root, &artifacts.release)?;
+
+    let mut load_plan = Vec::new();
+    for rel_path in module_plan {
+        let source = modules_root.join(&rel_path);
+        if !source.is_file() {
+            warn!(module = %rel_path, "skipping missing early module payload");
+            continue;
+        }
+        let initrd_path = format!("lib/modules/{}/{}", artifacts.release, rel_path);
+        image.ensure_file_from_path(&initrd_path, &source, 0o644)?;
+        load_plan.extend_from_slice(initrd_path.as_bytes());
+        load_plan.push(b'\n');
+    }
+    image.ensure_file(
+        MODULE_LOAD_PLAN_PATH.trim_start_matches('/'),
+        0o644,
+        &load_plan,
+    )?;
+    image.finish()
+}
+
+fn write_boot_image(
+    profile: &DeviceProfile,
+    artifacts: &KernelArtifacts,
+    initrd: Vec<u8>,
+    output: &Path,
+) -> Result<()> {
+    let kernel_image = fs::read(&artifacts.image)
+        .with_context(|| format!("read kernel image {}", artifacts.image.display()))?;
+    let dtb = fs::read(&artifacts.dtb)
+        .with_context(|| format!("read dtb {}", artifacts.dtb.display()))?;
+    let boot_image = BootImageBuilder::new(
+        profile,
+        BootImageComponents {
+            kernel_image,
+            initrd,
+            dtb,
+            kernel_cmdline_append: String::new(),
+        },
+    )
+    .build()
+    .map_err(|err| anyhow!(err.to_string()))?;
+
+    if let Some(parent) = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    fs::write(output, boot_image).with_context(|| format!("write boot image {}", output.display()))
+}
+
+async fn fastboot_boot(profile: &DeviceProfile, boot_image: &Path, wait: Duration) -> Result<()> {
+    let boot_image =
+        fs::read(boot_image).with_context(|| format!("read {}", boot_image.display()))?;
+    let mut fastboot = wait_for_fastboot_device(profile, wait).await?;
+    FastbootBoot::new(&boot_image)
+        .run(&mut fastboot)
+        .await
+        .map_err(|err| anyhow!("fastboot handoff failed: {err}"))
+}
+
+async fn wait_for_fastboot_device(profile: &DeviceProfile, wait: Duration) -> Result<FastbootRusb> {
+    let filters = profile_filters(std::slice::from_ref(profile));
+    let mut watcher = DeviceWatcher::new(&filters).context("starting USB hotplug watcher")?;
+    let deadline = if wait.is_zero() {
+        None
+    } else {
+        Some(Instant::now() + wait)
+    };
+    let mut waiting = false;
+
+    loop {
+        match watcher.try_next_event() {
+            Poll::Ready(Ok(DeviceEvent::Arrived { device })) => {
+                if let Some(fastboot) = probe_arrived_device(profile, device).await? {
+                    return Ok(fastboot);
+                }
+            }
+            Poll::Ready(Ok(DeviceEvent::Left { .. })) => {}
+            Poll::Ready(Err(err)) => bail!("USB watcher disconnected: {err}"),
+            Poll::Pending => {
+                if !waiting {
+                    waiting = true;
+                    if wait.is_zero() {
+                        info!(profile = %profile.id, "waiting for fastboot device");
+                    } else {
+                        info!(profile = %profile.id, wait_seconds = wait.as_secs(), "waiting for fastboot device");
+                    }
+                }
+
+                if let Some(deadline) = deadline {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        bail!(
+                            "timed out waiting for fastboot device matching {}",
+                            profile.id
+                        );
+                    }
+                    tokio::time::sleep(
+                        deadline
+                            .saturating_duration_since(now)
+                            .min(Duration::from_millis(100)),
+                    )
+                    .await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+}
+
+async fn probe_arrived_device(
+    profile: &DeviceProfile,
+    device: RusbDeviceHandle,
+) -> Result<Option<FastbootRusb>> {
+    let vid = device.vid();
+    let pid = device.pid();
+    if !profile_matches_vid_pid(profile, vid, pid) {
+        return Ok(None);
+    }
+
+    let mut fastboot = match device.open_fastboot().await {
+        Ok(fastboot) => fastboot,
+        Err(err) => {
+            info!(%err, vid = %format!("{vid:04x}"), pid = %format!("{pid:04x}"), "skipping fastboot device after open failure");
+            return Ok(None);
+        }
+    };
+
+    let mut session = FastbootSession::new(&mut fastboot);
+    match session.probe_profile(profile).await {
+        Ok(()) => {
+            info!(profile = %profile.id, vid = %format!("{vid:04x}"), pid = %format!("{pid:04x}"), "detected fastboot device");
+            Ok(Some(fastboot))
+        }
+        Err(err) => {
+            debug!(profile = %profile.id, error = ?err, "fastboot probe failed");
+            Ok(None)
+        }
+    }
+}
+
+async fn serve_runtime(args: &Args, prepared: &PreparedKboop) -> Result<()> {
+    let rootfs_reader = open_export_reader(&prepared.rootfs)?;
+    let modules_reader = open_export_reader(&prepared.modules_image)?;
+    let rootfs_size = fs::metadata(&prepared.rootfs)
+        .with_context(|| format!("stat {}", prepared.rootfs.display()))?
+        .len();
+    let modules_size = fs::metadata(&prepared.modules_image)
+        .with_context(|| format!("stat {}", prepared.modules_image.display()))?
+        .len();
+    let exports = vec![
+        NativeSmooExport {
+            identity: block_identity_string(rootfs_reader.as_ref()),
+            reader: rootfs_reader,
+            size_bytes: rootfs_size,
+            export_id: Some(ROOTFS_EXPORT_ID),
+        },
+        NativeSmooExport {
+            identity: block_identity_string(modules_reader.as_ref()),
+            reader: modules_reader,
+            size_bytes: modules_size,
+            export_id: Some(MODULES_EXPORT_ID),
+        },
+    ];
+    let (tx, rx) = std::sync::mpsc::channel::<SmooHostEvent>();
+    let logger = std::thread::spawn(move || {
+        while let Ok(event) = rx.recv() {
+            log_smoo_event(event);
+        }
+    });
+    let result = run_native_smoo_host_exports(
+        exports,
+        SmooHostOptions {
+            impersonate_fastboot: true,
+            metrics_port: args.smoo_metrics_port,
+        },
+        tx,
+        CancellationToken::new(),
+    )
+    .await;
+    let _ = logger.join();
+    result
+}
+
+fn open_export_reader(path: &Path) -> Result<Arc<dyn BlockReader>> {
+    let reader = FileReader::open(path, DEFAULT_BLOCK_SIZE)
+        .map_err(|err| anyhow!("open export reader {}: {err}", path.display()))?;
+    Ok(Arc::new(reader))
+}
+
+fn log_smoo_event(event: SmooHostEvent) {
+    match event {
+        SmooHostEvent::Phase { phase, detail } => info!(?phase, detail = %detail, "smoo host"),
+        SmooHostEvent::Log(line) => info!(message = %line, "smoo host"),
+        SmooHostEvent::Status {
+            active,
+            export_count,
+            session_id,
+            ios_up,
+            ios_down,
+            bytes_up,
+            bytes_down,
+            inflight_requests,
+            max_inflight_requests,
+        } => debug!(
+            active,
+            export_count,
+            session_id,
+            ios_up,
+            ios_down,
+            bytes_up,
+            bytes_down,
+            inflight_requests,
+            max_inflight_requests,
+            "smoo status"
+        ),
+    }
+}
+
+fn read_module_metadata(modules_root: &Path) -> Result<ModuleMetadata> {
+    let dep_data = fs::read(modules_root.join("modules.dep")).unwrap_or_default();
+    let builtin_data = fs::read(modules_root.join("modules.builtin")).unwrap_or_default();
+    let (deps, paths) = parse_modules_dep(&dep_data);
+    let builtin = parse_modules_builtin(&builtin_data);
+    Ok(ModuleMetadata {
+        deps,
+        paths,
+        builtin,
+    })
+}
+
+fn parse_modules_dep(data: &[u8]) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, String>) {
+    let mut deps = BTreeMap::new();
+    let mut paths = BTreeMap::new();
+    for line in data.split(|b| *b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((left, right)) = split_once(line, b':') else {
+            continue;
+        };
+        let module = module_name_from_path(left);
+        if let Ok(path) = std::str::from_utf8(left) {
+            paths.insert(module.clone(), path.trim().to_string());
+        }
+        let mut module_deps = Vec::new();
+        for dep in right.split(|b| *b == b' ').filter(|dep| !dep.is_empty()) {
+            module_deps.push(module_name_from_path(dep));
+        }
+        deps.insert(module, module_deps);
+    }
+    (deps, paths)
+}
+
+fn parse_modules_builtin(data: &[u8]) -> BTreeSet<String> {
+    data.split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(module_name_from_path)
+        .collect()
+}
+
+fn collect_early_module_plan(metadata: &ModuleMetadata) -> Vec<String> {
+    let mut visited = BTreeSet::new();
+    let mut out = Vec::new();
+    for module in EARLY_MODULES {
+        collect_module(module, metadata, &mut visited, &mut out);
+    }
+    out
+}
+
+fn collect_module(
+    module: &str,
+    metadata: &ModuleMetadata,
+    visited: &mut BTreeSet<String>,
+    out: &mut Vec<String>,
+) {
+    let module = normalize_module_name(module);
+    if !visited.insert(module.clone()) {
+        return;
+    }
+    if let Some(deps) = metadata.deps.get(&module) {
+        for dep in deps {
+            collect_module(dep, metadata, visited, out);
+        }
+    }
+    if metadata.builtin.contains(&module) {
+        return;
+    }
+    match metadata.paths.get(&module) {
+        Some(path) => out.push(path.clone()),
+        None => {
+            warn!(module = %module, "early module not found in modules.dep or modules.builtin; assuming built-in")
+        }
+    }
+}
+
+fn module_name_from_path(path: &[u8]) -> String {
+    let path = std::str::from_utf8(path).unwrap_or_default().trim();
+    let base = path.rsplit('/').next().unwrap_or(path);
+    normalize_module_name(strip_module_suffix(base))
+}
+
+fn normalize_module_name(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+fn strip_module_suffix(name: &str) -> &str {
+    let mut out = name;
+    for suffix in [".ko.zst", ".ko.xz", ".ko.gz", ".ko"] {
+        if let Some(stripped) = out.strip_suffix(suffix) {
+            out = stripped;
+            break;
+        }
+    }
+    out
+}
+
+fn split_once(bytes: &[u8], needle: u8) -> Option<(&[u8], &[u8])> {
+    bytes
+        .iter()
+        .position(|b| *b == needle)
+        .map(|idx| (&bytes[..idx], &bytes[idx + 1..]))
+}
+
+fn add_module_indexes(image: &mut CpioImage, modules_root: &Path, release: &str) -> Result<()> {
+    for name in ["modules.dep", "modules.builtin", "modules.order"] {
+        let source = modules_root.join(name);
+        if source.is_file() {
+            image.ensure_file_from_path(
+                &format!("lib/modules/{release}/{name}"),
+                &source,
+                0o644,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn make_command(kernel_tree: &Path, build_dir: Option<&Path>, arch: &str) -> Result<Command> {
+    let mut command = Command::new(env::var_os("MAKE").unwrap_or_else(|| OsString::from("make")));
+    command.current_dir(kernel_tree).env("ARCH", arch);
+    if let Some(build_dir) = build_dir {
+        command.arg(format!("O={}", build_dir.display()));
+    }
+    if env::var_os("CROSS_COMPILE").is_none() && env::var_os("LLVM").is_none() && arch == "arm64" {
+        command.env("CROSS_COMPILE", "aarch64-linux-gnu-");
+    }
+    Ok(command)
+}
+
+fn run_command(mut command: Command, action: &str) -> Result<()> {
+    debug!(?command, action, "running command");
+    let status = command
+        .status()
+        .with_context(|| format!("spawn {action}"))?;
+    if !status.success() {
+        bail!("{action} failed with {status}");
+    }
+    Ok(())
+}
+
+fn copy_tree(source: &Path, target: &Path) -> Result<()> {
+    let metadata =
+        fs::symlink_metadata(source).with_context(|| format!("stat {}", source.display()))?;
+    if metadata.file_type().is_symlink() {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        let link_target =
+            fs::read_link(source).with_context(|| format!("readlink {}", source.display()))?;
+        unix_fs::symlink(&link_target, target).with_context(|| {
+            format!("symlink {} -> {}", target.display(), link_target.display())
+        })?;
+    } else if metadata.is_dir() {
+        fs::create_dir_all(target).with_context(|| format!("create {}", target.display()))?;
+        let mut entries = fs::read_dir(source)
+            .with_context(|| format!("read directory {}", source.display()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .with_context(|| format!("read directory entries under {}", source.display()))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            copy_tree(&entry.path(), &target.join(entry.file_name()))?;
+        }
+    } else if metadata.is_file() {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        fs::copy(source, target)
+            .with_context(|| format!("copy {} to {}", source.display(), target.display()))?;
+    }
+    Ok(())
+}
+
+fn profile_fastboot_vid_pid(profile: &DeviceProfile) -> Result<(u16, u16)> {
+    let rule = profile
+        .r#match
+        .first()
+        .ok_or_else(|| anyhow!("device profile {} has no fastboot match rules", profile.id))?;
+    Ok((rule.fastboot.vid, rule.fastboot.pid))
+}
+
+fn resolve_build_dir(kernel_tree: &Path, build_dir: Option<&Path>) -> Result<Option<PathBuf>> {
+    let Some(build_dir) = build_dir else {
+        return Ok(None);
+    };
+    let path = if build_dir.is_absolute() {
+        build_dir.to_path_buf()
+    } else {
+        kernel_tree.join(build_dir)
+    };
+    fs::create_dir_all(&path).with_context(|| format!("create {}", path.display()))?;
+    Ok(Some(path))
+}
+
+fn resolve_work_dir(build_root: &Path, work_dir: Option<&Path>) -> Result<PathBuf> {
+    let path = match work_dir {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => env::current_dir()?.join(path),
+        None => build_root.join(".kboop"),
+    };
+    Ok(path)
+}
+
+fn canonical_file(path: &Path, description: &str) -> Result<PathBuf> {
+    let path =
+        fs::canonicalize(path).with_context(|| format!("canonicalize {}", path.display()))?;
+    ensure_file(&path, description)?;
+    Ok(path)
+}
+
+fn canonical_dir(path: &Path, description: &str) -> Result<PathBuf> {
+    let path =
+        fs::canonicalize(path).with_context(|| format!("canonicalize {}", path.display()))?;
+    ensure!(path.is_dir(), "missing {description}: {}", path.display());
+    Ok(path)
+}
+
+fn ensure_file(path: &Path, description: &str) -> Result<()> {
+    ensure!(path.is_file(), "missing {description}: {}", path.display());
+    Ok(())
+}
+
+fn ensure_aligned_file(path: &Path, block_size: u32) -> Result<()> {
+    let len = fs::metadata(path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    ensure!(
+        len.is_multiple_of(block_size as u64),
+        "{} size {} is not aligned to {} bytes",
+        path.display(),
+        len,
+        block_size
+    );
+    Ok(())
+}
+
+fn replace_dir(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("remove {}", path.display())),
+    }
+    fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))
+}
+
+fn parallel_jobs() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+fn workspace_root() -> Result<PathBuf> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| anyhow!("could not resolve kboop workspace root"))
+}
+
+fn cargo_target_dir(workspace: &Path) -> PathBuf {
+    match env::var_os("CARGO_TARGET_DIR") {
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if path.is_absolute() {
+                path
+            } else {
+                workspace.join(path)
+            }
+        }
+        None => workspace.join("target"),
+    }
+}
+
+#[derive(Clone)]
+struct CpioEntry {
+    path: String,
+    mode: u32,
+    data: Vec<u8>,
+    rdev_major: u32,
+    rdev_minor: u32,
+}
+
+struct CpioImage {
+    entries: Vec<CpioEntry>,
+    index: BTreeSet<String>,
+}
+
+impl CpioImage {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: BTreeSet::new(),
+        }
+    }
+
+    fn ensure_dir(&mut self, path: &str) -> Result<()> {
+        let path = normalize_cpio_path(path)?;
+        if self.index.contains(&path) {
+            return Ok(());
+        }
+        self.push(CpioEntry {
+            path,
+            mode: 0o040755,
+            data: Vec::new(),
+            rdev_major: 0,
+            rdev_minor: 0,
+        });
+        Ok(())
+    }
+
+    fn ensure_char_dev(&mut self, path: &str, mode: u32, major: u32, minor: u32) -> Result<()> {
+        let path = normalize_cpio_path(path)?;
+        self.ensure_parent_dirs(&path)?;
+        if self.index.contains(&path) {
+            return Ok(());
+        }
+        self.push(CpioEntry {
+            path,
+            mode: 0o020000 | mode,
+            data: Vec::new(),
+            rdev_major: major,
+            rdev_minor: minor,
+        });
+        Ok(())
+    }
+
+    fn ensure_file_from_path(&mut self, path: &str, source: &Path, mode: u32) -> Result<()> {
+        let data = fs::read(source).with_context(|| format!("read {}", source.display()))?;
+        self.ensure_file(path, mode, &data)
+    }
+
+    fn ensure_file(&mut self, path: &str, mode: u32, data: &[u8]) -> Result<()> {
+        let path = normalize_cpio_path(path)?;
+        self.ensure_parent_dirs(&path)?;
+        if self.index.contains(&path) {
+            return Ok(());
+        }
+        self.push(CpioEntry {
+            path,
+            mode: 0o100000 | mode,
+            data: data.to_vec(),
+            rdev_major: 0,
+            rdev_minor: 0,
+        });
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>> {
+        self.entries.sort_by(|a, b| {
+            let a_dir = (a.mode & 0o170000) == 0o040000;
+            let b_dir = (b.mode & 0o170000) == 0o040000;
+            match (a_dir, b_dir) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                _ => a.path.cmp(&b.path),
+            }
+        });
+        let mut writer = NewcWriter::new();
+        for entry in self.entries {
+            writer.entry(&entry)?;
+        }
+        writer.finish()
+    }
+
+    fn ensure_parent_dirs(&mut self, path: &str) -> Result<()> {
+        let parents: Vec<String> = parent_paths(path).map(str::to_string).collect();
+        for parent in parents.into_iter().rev() {
+            self.ensure_dir(&parent)?;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, entry: CpioEntry) {
+        self.index.insert(entry.path.clone());
+        self.entries.push(entry);
+    }
+}
+
+struct NewcWriter {
+    buf: Vec<u8>,
+    ino: u32,
+}
+
+impl NewcWriter {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            ino: 1,
+        }
+    }
+
+    fn entry(&mut self, entry: &CpioEntry) -> Result<()> {
+        let namesize = entry.path.len() + 1;
+        let filesize: u32 = entry
+            .data
+            .len()
+            .try_into()
+            .map_err(|_| anyhow!("cpio entry too large: {}", entry.path))?;
+        self.buf.extend_from_slice(b"070701");
+        self.write_hex(self.ino);
+        self.ino = self.ino.wrapping_add(1);
+        self.write_hex(entry.mode);
+        self.write_hex(0);
+        self.write_hex(0);
+        self.write_hex(if (entry.mode & 0o170000) == 0o040000 {
+            2
+        } else {
+            1
+        });
+        self.write_hex(0);
+        self.write_hex(filesize);
+        self.write_hex(0);
+        self.write_hex(0);
+        self.write_hex(entry.rdev_major);
+        self.write_hex(entry.rdev_minor);
+        self.write_hex(namesize as u32);
+        self.write_hex(0);
+        self.buf.extend_from_slice(entry.path.as_bytes());
+        self.buf.push(0);
+        self.pad();
+        self.buf.extend_from_slice(&entry.data);
+        self.pad();
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<u8>> {
+        self.entry(&CpioEntry {
+            path: "TRAILER!!!".to_string(),
+            mode: 0o100644,
+            data: Vec::new(),
+            rdev_major: 0,
+            rdev_minor: 0,
+        })?;
+        Ok(self.buf)
+    }
+
+    fn write_hex(&mut self, value: u32) {
+        write!(&mut self.buf, "{value:08x}").expect("write to Vec cannot fail");
+    }
+
+    fn pad(&mut self) {
+        while !self.buf.len().is_multiple_of(4) {
+            self.buf.push(0);
+        }
+    }
+}
+
+fn normalize_cpio_path(path: &str) -> Result<String> {
+    let path = path.trim_start_matches('/');
+    ensure!(!path.is_empty(), "cpio path must not be empty");
+    ensure!(!path.contains("\0"), "cpio path contains NUL: {path:?}");
+    Ok(path.to_string())
+}
+
+fn parent_paths(path: &str) -> impl Iterator<Item = &str> {
+    let mut end = path.rfind('/');
+    std::iter::from_fn(move || {
+        let idx = end?;
+        let parent = &path[..idx];
+        end = parent.rfind('/');
+        if parent.is_empty() {
+            None
+        } else {
+            Some(parent)
+        }
+    })
+}
