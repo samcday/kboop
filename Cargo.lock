@@ -1574,6 +1574,7 @@ name = "kboop-init"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "gadgetry-most-foul",
  "kboop-common",
  "libc 0.2.186",
  "serde_json",

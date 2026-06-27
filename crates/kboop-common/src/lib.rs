@@ -7,6 +7,7 @@ pub const INIT_CONFIG_PATH: &str = "/etc/kboop/config.json";
 pub const MODULE_LOAD_PLAN_PATH: &str = "/etc/kboop/modules-load";
 pub const SMOO_STATE_PATH: &str = "/run/smoo/state.json";
 pub const SMOO_EXPORT_MAP_PATH: &str = "/run/smoo/exports.json";
+pub const DEFAULT_USB_SERIAL: &str = "kboop";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InitConfig {
@@ -21,6 +22,8 @@ pub struct InitConfig {
     pub smoo_queue_count: u16,
     pub smoo_queue_depth: u16,
     pub smoo_max_io_bytes: Option<usize>,
+    pub serial_enabled: bool,
+    pub usb_serial: String,
 }
 
 impl InitConfig {
@@ -41,6 +44,8 @@ impl InitConfig {
             smoo_queue_count: 1,
             smoo_queue_depth: 16,
             smoo_max_io_bytes: Some(1024 * 1024),
+            serial_enabled: true,
+            usb_serial: DEFAULT_USB_SERIAL.to_string(),
         }
     }
 }

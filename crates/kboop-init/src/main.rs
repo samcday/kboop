@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -8,6 +8,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use gadgetry_most_foul::{
+    Class, Config, Gadget, Id, RegGadget, Strings,
+    function::{
+        custom::{Custom, CustomBuilder, Endpoint, EndpointDirection, Interface, TransferType},
+        serial::{Serial, SerialClass},
+    },
+};
 use kboop_common::{
     INIT_CONFIG_PATH, InitConfig, MODULE_LOAD_PLAN_PATH, SMOO_EXPORT_MAP_PATH, SMOO_STATE_PATH,
     SmooExportMap,
@@ -15,10 +22,17 @@ use kboop_common::{
 
 const CORE_DIRS: &[&str] = &["/proc", "/sys", "/dev", "/run"];
 const MODULE_INIT_COMPRESSED_FILE: libc::c_int = 4;
+const SMOO_SUBCLASS: u8 = 0x53;
+const SMOO_PROTOCOL: u8 = 0x4D;
+const FASTBOOT_SUBCLASS: u8 = 0x42;
+const FASTBOOT_PROTOCOL: u8 = 0x03;
+const SMOO_FFS_DIR_ENV: &str = "KBOOP_SMOO_FFS_DIR";
 
 fn main() {
     let result = if std::env::args().any(|arg| arg == "--smoo-child") {
         run_smoo_child()
+    } else if std::env::args().any(|arg| arg == "--serial-daemon") {
+        run_serial_daemon()
     } else {
         run_pid1()
     };
@@ -43,7 +57,31 @@ fn run_pid1() -> Result<()> {
     let config = read_init_config().context("read init config")?;
     load_initrd_modules().context("load initrd modules")?;
 
-    let mut smoo_child = spawn_smoo_child().context("spawn smoo child")?;
+    if !wait_for_udc(Duration::from_secs(15))? {
+        bail!("timed out waiting for USB device controller");
+    }
+    let gadget_guard = setup_configfs(&config).context("setup configfs gadget")?;
+    let ffs_dir = gadget_guard.ffs_dir.clone();
+    let mut smoo_child = spawn_smoo_child(&ffs_dir).context("spawn smoo child")?;
+    if !wait_for_ffs_endpoints(&ffs_dir, Duration::from_secs(15), &mut smoo_child)? {
+        bail!(
+            "timed out waiting for smoo FunctionFS endpoints under {}",
+            ffs_dir.display()
+        );
+    }
+    let udc = gadgetry_most_foul::default_udc().context("locate UDC")?;
+    gadget_guard
+        .registration
+        .bind(Some(&udc))
+        .context("bind gadget to UDC")?;
+    if config.serial_enabled {
+        if let Err(err) = spawn_serial_daemon() {
+            log_line(&format!(
+                "kboop-init: failed to spawn serial daemon: {err:#}"
+            ));
+        }
+    }
+
     let (rootfs_dev, modules_dev) = wait_for_exports(&config, &mut smoo_child)
         .context("wait for smoo exported block devices")?;
 
@@ -133,9 +171,10 @@ fn finit_module(path: &Path) -> io::Result<()> {
     }
 }
 
-fn spawn_smoo_child() -> Result<Child> {
+fn spawn_smoo_child(ffs_dir: &Path) -> Result<Child> {
     Command::new("/init")
         .arg("--smoo-child")
+        .env(SMOO_FFS_DIR_ENV, ffs_dir)
         .spawn()
         .context("spawn /init --smoo-child")
 }
@@ -156,7 +195,10 @@ fn run_smoo_child() -> Result<()> {
         adopt: false,
         adopt_deadline: None,
         metrics_port: 0,
-        ffs_dir: None,
+        ffs_dir: Some(PathBuf::from(
+            std::env::var_os(SMOO_FFS_DIR_ENV)
+                .ok_or_else(|| anyhow!("missing {SMOO_FFS_DIR_ENV} for smoo child"))?,
+        )),
         mimic_fastboot: config.smoo_mimic_fastboot,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -164,6 +206,199 @@ fn run_smoo_child() -> Result<()> {
         .build()
         .context("build tokio runtime")?;
     runtime.block_on(smoo_gadget_app::run_with_args(args))
+}
+
+struct GadgetGuard {
+    registration: RegGadget,
+    ffs_dir: PathBuf,
+}
+
+fn setup_configfs(config: &InitConfig) -> Result<GadgetGuard> {
+    gadgetry_most_foul::remove_all().context("remove existing USB gadgets")?;
+    let mut builder = configfs_builder(config);
+    builder.ffs_no_init = true;
+    let (mut custom, handle) = builder.build();
+
+    let klass = Class::INTERFACE_SPECIFIC;
+    let id = Id::new(config.smoo_vendor_id, config.smoo_product_id);
+    let strings = Strings::new("kboop", "kboop gadget", config.usb_serial.as_str());
+    let mut gadget_config = Config::new("config").with_function(handle);
+
+    if config.serial_enabled {
+        let serial_builder = Serial::builder(SerialClass::Acm);
+        let (_serial, serial_handle) = serial_builder.build();
+        gadget_config = gadget_config.with_function(serial_handle);
+        log_line("kboop-init: enabled USB ACM serial function");
+    }
+
+    let gadget = Gadget::new(klass, id, strings).with_config(gadget_config);
+    let registration = gadget.register().context("register gadget")?;
+    let ffs_dir = custom.ffs_dir().context("resolve smoo FunctionFS dir")?;
+    Ok(GadgetGuard {
+        registration,
+        ffs_dir,
+    })
+}
+
+fn configfs_builder(config: &InitConfig) -> CustomBuilder {
+    let (subclass, protocol) = if config.smoo_mimic_fastboot {
+        (FASTBOOT_SUBCLASS, FASTBOOT_PROTOCOL)
+    } else {
+        (SMOO_SUBCLASS, SMOO_PROTOCOL)
+    };
+    Custom::builder().with_interface(
+        Interface::new(Class::vendor_specific(subclass, protocol), "smoo")
+            .with_endpoint(interrupt_in_ep())
+            .with_endpoint(interrupt_out_ep())
+            .with_endpoint(bulk_in_ep())
+            .with_endpoint(bulk_out_ep()),
+    )
+}
+
+fn interrupt_in_ep() -> Endpoint {
+    let (_, dir) = EndpointDirection::device_to_host();
+    make_ep(dir, TransferType::Interrupt, 1024)
+}
+
+fn interrupt_out_ep() -> Endpoint {
+    let (_, dir) = EndpointDirection::host_to_device();
+    make_ep(dir, TransferType::Interrupt, 1024)
+}
+
+fn bulk_in_ep() -> Endpoint {
+    let (_, dir) = EndpointDirection::device_to_host();
+    make_ep(dir, TransferType::Bulk, 512)
+}
+
+fn bulk_out_ep() -> Endpoint {
+    let (_, dir) = EndpointDirection::host_to_device();
+    make_ep(dir, TransferType::Bulk, 512)
+}
+
+fn make_ep(direction: EndpointDirection, ty: TransferType, packet_size: u16) -> Endpoint {
+    let mut ep = match ty {
+        TransferType::Bulk => Endpoint::bulk(direction),
+        _ => Endpoint::custom(direction, ty),
+    };
+    ep.max_packet_size_hs = packet_size;
+    ep.max_packet_size_ss = packet_size;
+    if matches!(ty, TransferType::Interrupt) {
+        ep.interval = 1;
+    }
+    ep
+}
+
+fn wait_for_udc(timeout: Duration) -> Result<bool> {
+    let start = Instant::now();
+    loop {
+        if let Ok(entries) = fs::read_dir("/sys/class/udc")
+            && entries.filter_map(|entry| entry.ok()).next().is_some()
+        {
+            return Ok(true);
+        }
+        if start.elapsed() >= timeout {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn wait_for_ffs_endpoints(ffs_dir: &Path, timeout: Duration, child: &mut Child) -> Result<bool> {
+    let start = Instant::now();
+    let ep1 = ffs_dir.join("ep1");
+    loop {
+        if ep1.exists() {
+            return Ok(true);
+        }
+        if let Some(status) = child.try_wait().context("poll smoo child")? {
+            bail!("smoo child exited before FunctionFS endpoints were ready: {status}");
+        }
+        if start.elapsed() >= timeout {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn spawn_serial_daemon() -> Result<Child> {
+    Command::new("/init")
+        .arg("--serial-daemon")
+        .spawn()
+        .context("spawn /init --serial-daemon")
+}
+
+fn run_serial_daemon() -> Result<()> {
+    mount_core_vfs().ok();
+    log_line("kboop-init: serial daemon starting");
+    loop {
+        if let Err(err) = stream_kmsg_to_serial() {
+            log_line(&format!("kboop-init: serial daemon: {err:#}; retrying"));
+            thread::sleep(Duration::from_secs(1));
+        }
+    }
+}
+
+fn stream_kmsg_to_serial() -> Result<()> {
+    let mut kmsg = File::open("/dev/kmsg").context("open /dev/kmsg")?;
+    let mut tty = OpenOptions::new()
+        .write(true)
+        .open("/dev/ttyGS0")
+        .context("open /dev/ttyGS0")?;
+    let mut buffer = vec![0u8; 8192];
+    let mut pending = Vec::new();
+    loop {
+        match kmsg.read(&mut buffer) {
+            Ok(0) => thread::sleep(Duration::from_millis(50)),
+            Ok(n) => {
+                pending.extend_from_slice(&buffer[..n]);
+                while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                    let mut line = pending.drain(..=pos).collect::<Vec<u8>>();
+                    if line.ends_with(b"\n") {
+                        line.pop();
+                    }
+                    if line.ends_with(b"\r") {
+                        line.pop();
+                    }
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let Some(sep) = line.iter().position(|&b| b == b';') else {
+                        continue;
+                    };
+                    let meta = &line[..sep];
+                    let msg = &line[sep + 1..];
+                    if msg.is_empty() {
+                        continue;
+                    }
+                    if let Some(prefix) = kmsg_prefix(meta) {
+                        tty.write_all(prefix.as_bytes())
+                            .context("write kmsg prefix to /dev/ttyGS0")?;
+                    }
+                    tty.write_all(msg)
+                        .context("write kmsg line to /dev/ttyGS0")?;
+                    tty.write_all(b"\r\n")
+                        .context("write newline to /dev/ttyGS0")?;
+                }
+                if pending.len() > 1024 * 1024 {
+                    pending.clear();
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).context("read /dev/kmsg"),
+        }
+    }
+}
+
+fn kmsg_prefix(meta: &[u8]) -> Option<String> {
+    let meta_str = std::str::from_utf8(meta).ok()?;
+    let mut parts = meta_str.splitn(4, ',');
+    let _pri = parts.next()?;
+    let _seq = parts.next()?;
+    let ts = parts.next()?;
+    let ts = ts.parse::<u64>().ok()?;
+    let secs = ts / 1_000_000;
+    let usec = ts % 1_000_000;
+    Some(format!("[{secs:>5}.{usec:06}] "))
 }
 
 fn wait_for_exports(config: &InitConfig, child: &mut Child) -> Result<(String, String)> {

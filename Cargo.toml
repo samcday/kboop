@@ -28,6 +28,7 @@ tokio = "1.48.0"
 tokio-util = "0.7.17"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter"] }
+gadgetry-most-foul = "0.1.1"
 
 [patch.crates-io]
 gibblox-android-sparse = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }

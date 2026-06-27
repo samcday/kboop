@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs as unix_fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -25,7 +26,8 @@ use fastboop_fastboot_rusb::{DeviceWatcher, FastbootRusb, RusbDeviceHandle};
 use gibblox_core::{BlockReader, block_identity_string};
 use gibblox_file::FileReader;
 use kboop_common::{
-    INIT_CONFIG_PATH, InitConfig, MODULE_LOAD_PLAN_PATH, MODULES_EXPORT_ID, ROOTFS_EXPORT_ID,
+    DEFAULT_USB_SERIAL, INIT_CONFIG_PATH, InitConfig, MODULE_LOAD_PLAN_PATH, MODULES_EXPORT_ID,
+    ROOTFS_EXPORT_ID,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -36,7 +38,7 @@ const DEFAULT_BLOCK_SIZE: u32 = 4096;
 const INIT_TARGET: &str = "aarch64-unknown-linux-musl";
 const INIT_PACKAGE: &str = "kboop-init";
 const INIT_BINARY: &str = "kboop-init";
-const EARLY_MODULES: &[&str] = &[
+const BASE_EARLY_MODULES: &[&str] = &[
     "configfs",
     "libcomposite",
     "usb_f_fs",
@@ -44,6 +46,8 @@ const EARLY_MODULES: &[&str] = &[
     "erofs",
     "overlay",
 ];
+
+const SERIAL_EARLY_MODULES: &[&str] = &["usb_f_acm"];
 
 const REQUIRED_KCONFIGS: &[KconfigRequirement] = &[
     KconfigRequirement::enabled("MODULES", "kboop needs initrd module loading"),
@@ -63,6 +67,11 @@ const REQUIRED_KCONFIGS: &[KconfigRequirement] = &[
     KconfigRequirement::module("EROFS_FS", "kboop mounts rootfs and modules as EROFS"),
     KconfigRequirement::enabled("EROFS_FS_ZIP", "compressed EROFS rootfs images must mount"),
     KconfigRequirement::module("OVERLAY_FS", "kboop overlays a tmpfs upper over rootfs"),
+];
+
+const SERIAL_KCONFIGS: &[KconfigRequirement] = &[
+    KconfigRequirement::enabled("USB_CONFIGFS_ACM", "kboop streams logs over CDC-ACM serial"),
+    KconfigRequirement::enabled("TTY", "CDC-ACM gadget serial depends on TTY"),
 ];
 
 #[derive(Debug, Parser)]
@@ -101,6 +110,12 @@ struct Args {
     /// Prepare artifacts but do not invoke fastboot or smoo hosting.
     #[arg(long)]
     no_boot: bool,
+    /// Disable streaming device kmsg over kboop's CDC-ACM gadget serial.
+    #[arg(long = "no-serial", default_value_t = true, action = clap::ArgAction::SetFalse)]
+    serial: bool,
+    /// USB serial string used by the kboop gadget descriptor.
+    #[arg(long, default_value = DEFAULT_USB_SERIAL)]
+    usb_serial: String,
     /// Wait up to N seconds for fastboot device detection (0 = forever).
     #[arg(long, default_value_t = 0)]
     wait: u64,
@@ -279,7 +294,7 @@ fn prepare_kernel_artifacts(
 ) -> Result<KernelArtifacts> {
     let dtb_target = format!("{}.dtb", profile.devicetree_name.trim_start_matches('/'));
     let build_root = build_dir.unwrap_or(kernel_tree);
-    let config_changed = repair_kernel_config(kernel_tree, build_dir, &args.arch)?;
+    let config_changed = repair_kernel_config(kernel_tree, build_dir, &args.arch, args.serial)?;
     let should_build = !args.no_build || config_changed;
     if config_changed && args.no_build {
         warn!("kernel .config was updated for kboop; ignoring --no-build for this run");
@@ -341,7 +356,12 @@ fn kernel_release(kernel_tree: &Path, build_dir: Option<&Path>, arch: &str) -> R
     Ok(release)
 }
 
-fn repair_kernel_config(kernel_tree: &Path, build_dir: Option<&Path>, arch: &str) -> Result<bool> {
+fn repair_kernel_config(
+    kernel_tree: &Path,
+    build_dir: Option<&Path>,
+    arch: &str,
+    serial_enabled: bool,
+) -> Result<bool> {
     let build_root = build_dir.unwrap_or(kernel_tree);
     let config_path = build_root.join(".config");
     ensure_file(&config_path, "kernel .config")?;
@@ -351,6 +371,9 @@ fn repair_kernel_config(kernel_tree: &Path, build_dir: Option<&Path>, arch: &str
 
     let config = read_kconfig(&config_path)?;
     let mut requirements = REQUIRED_KCONFIGS.to_vec();
+    if serial_enabled {
+        requirements.extend_from_slice(SERIAL_KCONFIGS);
+    }
     if module_compression_enabled(&config) {
         requirements.push(KconfigRequirement::enabled(
             "MODULE_DECOMPRESS",
@@ -576,10 +599,12 @@ fn build_initrd(
     config.smoo_queue_count = args.smoo_queue_count;
     config.smoo_queue_depth = args.smoo_queue_depth;
     config.smoo_max_io_bytes = Some(args.smoo_max_io_bytes);
+    config.serial_enabled = args.serial;
+    config.usb_serial = args.usb_serial.clone();
 
     let modules_root = artifacts.installed_modules.join(&artifacts.release);
     let metadata = read_module_metadata(&modules_root)?;
-    let module_plan = collect_early_module_plan(&metadata);
+    let module_plan = collect_early_module_plan(&metadata, args.serial);
 
     let mut image = CpioImage::new();
     for dir in [
@@ -750,6 +775,17 @@ async fn probe_arrived_device(
 }
 
 async fn serve_runtime(args: &Args, prepared: &PreparedKboop) -> Result<()> {
+    let _serial_thread = if args.serial {
+        let profile = load_device_profile(&args.device_profile)?;
+        let (vid, pid) = profile_fastboot_vid_pid(&profile)?;
+        let serial = args.usb_serial.clone();
+        Some(std::thread::spawn(move || {
+            stream_serial_logs_forever(vid, pid, serial);
+        }))
+    } else {
+        None
+    };
+
     let rootfs_reader = open_export_reader(&prepared.rootfs)?;
     let modules_reader = open_export_reader(&prepared.modules_image)?;
     let rootfs_size = fs::metadata(&prepared.rootfs)
@@ -827,6 +863,123 @@ fn log_smoo_event(event: SmooHostEvent) {
     }
 }
 
+fn stream_serial_logs_forever(vid: u16, pid: u16, serial: String) {
+    loop {
+        let path = wait_for_serial_tty(vid, pid, &serial);
+        info!(path = %path.display(), "streaming device kmsg over serial");
+        if let Err(err) = stream_serial_path(&path) {
+            warn!(path = %path.display(), error = ?err, "serial stream ended; reconnecting");
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn wait_for_serial_tty(vid: u16, pid: u16, serial: &str) -> PathBuf {
+    let mut last_log = Instant::now() - Duration::from_secs(10);
+    loop {
+        match find_serial_tty(vid, pid, serial) {
+            Ok(Some(path)) => return path,
+            Ok(None) => {}
+            Err(err) => warn!(error = ?err, "serial tty scan failed"),
+        }
+        if last_log.elapsed() >= Duration::from_secs(5) {
+            info!(vid = %format!("{vid:04x}"), pid = %format!("{pid:04x}"), serial, "waiting for kboop serial tty");
+            last_log = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+fn find_serial_tty(vid: u16, pid: u16, serial: &str) -> Result<Option<PathBuf>> {
+    let Ok(entries) = fs::read_dir("/sys/class/tty") else {
+        return Ok(None);
+    };
+    let mut entries = entries
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("read /sys/class/tty entries")?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("ttyACM") {
+            continue;
+        }
+        let device = entry.path().join("device");
+        let Ok(device) = fs::canonicalize(device) else {
+            continue;
+        };
+        if serial_tty_matches(&device, vid, pid, serial) {
+            return Ok(Some(Path::new("/dev").join(name.as_ref())));
+        }
+    }
+    Ok(None)
+}
+
+fn serial_tty_matches(device: &Path, vid: u16, pid: u16, serial: &str) -> bool {
+    let expected_vid = format!("{vid:04x}");
+    let expected_pid = format!("{pid:04x}");
+    let expected_serial = serial.trim();
+    let mut current = Some(device.to_path_buf());
+    while let Some(path) = current {
+        let vendor = read_sysfs_trimmed(&path.join("idVendor"));
+        let product = read_sysfs_trimmed(&path.join("idProduct"));
+        if vendor.as_deref() == Some(expected_vid.as_str())
+            && product.as_deref() == Some(expected_pid.as_str())
+        {
+            if expected_serial.is_empty() {
+                return true;
+            }
+            return read_sysfs_trimmed(&path.join("serial")).as_deref() == Some(expected_serial);
+        }
+        current = path.parent().map(Path::to_path_buf);
+    }
+    false
+}
+
+fn read_sysfs_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|value| value.trim().to_string())
+}
+
+fn stream_serial_path(path: &Path) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open serial tty {}", path.display()))?;
+    configure_serial_raw(&file)
+        .with_context(|| format!("configure serial tty {}", path.display()))?;
+
+    let mut stdout = io::stdout().lock();
+    let mut buffer = [0u8; 4096];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                stdout.write_all(&buffer[..n]).context("write serial log")?;
+                stdout.flush().ok();
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err).context("read serial tty"),
+        }
+    }
+}
+
+fn configure_serial_raw(file: &File) -> io::Result<()> {
+    let fd = file.as_raw_fd();
+    let mut termios = unsafe { std::mem::zeroed::<libc::termios>() };
+    if unsafe { libc::tcgetattr(fd, &mut termios) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe { libc::cfmakeraw(&mut termios) };
+    termios.c_cflag |= libc::CLOCAL | libc::CREAD;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn read_module_metadata(modules_root: &Path) -> Result<ModuleMetadata> {
     let dep_data = fs::read(modules_root.join("modules.dep")).unwrap_or_default();
     let builtin_data = fs::read(modules_root.join("modules.builtin")).unwrap_or_default();
@@ -869,11 +1022,16 @@ fn parse_modules_builtin(data: &[u8]) -> BTreeSet<String> {
         .collect()
 }
 
-fn collect_early_module_plan(metadata: &ModuleMetadata) -> Vec<String> {
+fn collect_early_module_plan(metadata: &ModuleMetadata, serial_enabled: bool) -> Vec<String> {
     let mut visited = BTreeSet::new();
     let mut out = Vec::new();
-    for module in EARLY_MODULES {
+    for module in BASE_EARLY_MODULES {
         collect_module(module, metadata, &mut visited, &mut out);
+    }
+    if serial_enabled {
+        for module in SERIAL_EARLY_MODULES {
+            collect_module(module, metadata, &mut visited, &mut out);
+        }
     }
     out
 }
