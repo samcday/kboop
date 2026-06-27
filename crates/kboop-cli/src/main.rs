@@ -104,6 +104,9 @@ struct Args {
     /// Use an existing kboop-init binary instead of building one.
     #[arg(long, value_name = "PATH")]
     init: Option<PathBuf>,
+    /// Extra kernel cmdline arguments to append to the boot image.
+    #[arg(long, value_name = "ARGS")]
+    cmdline: Vec<String>,
     /// Write boot.img here. Defaults to <work-dir>/boot.img.
     #[arg(long, value_name = "PATH")]
     boot_image: Option<PathBuf>,
@@ -271,7 +274,7 @@ async fn prepare(args: &Args) -> Result<PreparedKboop> {
         .boot_image
         .clone()
         .unwrap_or_else(|| work_dir.join("boot.img"));
-    write_boot_image(&profile, &artifacts, initrd, &boot_image)?;
+    write_boot_image(&profile, &artifacts, initrd, &boot_image, &args.cmdline)?;
     Ok(PreparedKboop {
         rootfs,
         modules_image,
@@ -656,7 +659,15 @@ fn write_boot_image(
     artifacts: &KernelArtifacts,
     initrd: Vec<u8>,
     output: &Path,
+    cmdline: &[String],
 ) -> Result<()> {
+    let kernel_cmdline_append = cmdline
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     let kernel_image = fs::read(&artifacts.image)
         .with_context(|| format!("read kernel image {}", artifacts.image.display()))?;
     let dtb = fs::read(&artifacts.dtb)
@@ -667,7 +678,7 @@ fn write_boot_image(
             kernel_image,
             initrd,
             dtb,
-            kernel_cmdline_append: String::new(),
+            kernel_cmdline_append,
         },
     )
     .build()
