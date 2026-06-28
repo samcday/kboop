@@ -104,6 +104,9 @@ struct Args {
     /// Use an existing kboop-init binary instead of building one.
     #[arg(long, value_name = "PATH")]
     init: Option<PathBuf>,
+    /// Additional kernel module to include in the initrd and load early. Repeatable.
+    #[arg(long = "early-module", value_name = "MODULE")]
+    early_modules: Vec<String>,
     /// Extra kernel cmdline arguments to append to the boot image.
     #[arg(long, value_name = "ARGS")]
     cmdline: Vec<String>,
@@ -607,7 +610,7 @@ fn build_initrd(
 
     let modules_root = artifacts.installed_modules.join(&artifacts.release);
     let metadata = read_module_metadata(&modules_root)?;
-    let module_plan = collect_early_module_plan(&metadata, args.serial);
+    let module_plan = collect_early_module_plan(&metadata, args.serial, &args.early_modules);
 
     let mut image = CpioImage::new();
     for dir in [
@@ -1033,7 +1036,11 @@ fn parse_modules_builtin(data: &[u8]) -> BTreeSet<String> {
         .collect()
 }
 
-fn collect_early_module_plan(metadata: &ModuleMetadata, serial_enabled: bool) -> Vec<String> {
+fn collect_early_module_plan(
+    metadata: &ModuleMetadata,
+    serial_enabled: bool,
+    early_modules: &[String],
+) -> Vec<String> {
     let mut visited = BTreeSet::new();
     let mut out = Vec::new();
     for module in BASE_EARLY_MODULES {
@@ -1041,6 +1048,11 @@ fn collect_early_module_plan(metadata: &ModuleMetadata, serial_enabled: bool) ->
     }
     if serial_enabled {
         for module in SERIAL_EARLY_MODULES {
+            collect_module(module, metadata, &mut visited, &mut out);
+        }
+    }
+    for module in early_modules.iter().map(String::as_str).map(str::trim) {
+        if !module.is_empty() {
             collect_module(module, metadata, &mut visited, &mut out);
         }
     }
@@ -1461,4 +1473,34 @@ fn parent_paths(path: &str) -> impl Iterator<Item = &str> {
             Some(parent)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn additional_early_modules_include_dependencies_first() {
+        let mut metadata = ModuleMetadata {
+            builtin: BASE_EARLY_MODULES
+                .iter()
+                .map(|module| normalize_module_name(module))
+                .collect(),
+            ..ModuleMetadata::default()
+        };
+        metadata
+            .deps
+            .insert("foo_bar".to_string(), vec!["baz".to_string()]);
+        metadata.deps.insert("baz".to_string(), Vec::new());
+        metadata
+            .paths
+            .insert("foo_bar".to_string(), "extra/foo-bar.ko".to_string());
+        metadata
+            .paths
+            .insert("baz".to_string(), "extra/baz.ko".to_string());
+
+        let modules = collect_early_module_plan(&metadata, false, &["foo-bar".to_string()]);
+
+        assert_eq!(modules, ["extra/baz.ko", "extra/foo-bar.ko"]);
+    }
 }
