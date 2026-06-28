@@ -19,6 +19,7 @@ gibblox-file = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781
 fastboop-core = { git = "https://github.com/samcday/fastboop.git", rev = "4ac8521e891871f5999e211df0e31efa046c834b" }
 fastboop-environment-std = { git = "https://github.com/samcday/fastboop.git", rev = "4ac8521e891871f5999e211df0e31efa046c834b" }
 fastboop-fastboot-rusb = { git = "https://github.com/samcday/fastboop.git", rev = "4ac8521e891871f5999e211df0e31efa046c834b" }
+flate2 = "1.1.9"
 kboop-common = { path = "crates/kboop-common" }
 libc = "0.2.177"
 serde = { version = "1.0.228", features = ["derive"] }

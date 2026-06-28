@@ -23,6 +23,7 @@ use fastboop_environment_std::{
     resolve_profile_in_pool, run_native_smoo_host_exports,
 };
 use fastboop_fastboot_rusb::{DeviceWatcher, FastbootRusb, RusbDeviceHandle};
+use flate2::{Compression, write::GzEncoder};
 use gibblox_core::{BlockReader, block_identity_string};
 use gibblox_file::FileReader;
 use kboop_common::{
@@ -51,6 +52,8 @@ const SERIAL_EARLY_MODULES: &[&str] = &["usb_f_acm"];
 
 const REQUIRED_KCONFIGS: &[KconfigRequirement] = &[
     KconfigRequirement::enabled("MODULES", "kboop needs initrd module loading"),
+    KconfigRequirement::enabled("BLK_DEV_INITRD", "kboop boots with a generated initrd"),
+    KconfigRequirement::enabled("RD_GZIP", "kboop generates a gzip-compressed initrd"),
     KconfigRequirement::enabled("DEVTMPFS", "kboop-init mounts devtmpfs"),
     KconfigRequirement::enabled(
         "TMPFS",
@@ -654,7 +657,10 @@ fn build_initrd(
         0o644,
         &load_plan,
     )?;
-    image.finish()
+    let cpio = image.finish()?;
+    let mut initrd = GzEncoder::new(Vec::new(), Compression::default());
+    initrd.write_all(&cpio).context("gzip initrd")?;
+    initrd.finish().context("finish gzip initrd")
 }
 
 fn write_boot_image(

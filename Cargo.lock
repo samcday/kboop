@@ -1551,6 +1551,7 @@ dependencies = [
  "fastboop-core",
  "fastboop-environment-std",
  "fastboop-fastboot-rusb",
+ "flate2",
  "gibblox-core",
  "gibblox-file",
  "kboop-common",
