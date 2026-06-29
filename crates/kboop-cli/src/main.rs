@@ -98,9 +98,12 @@ struct Args {
     /// Working/cache directory for generated modules, initrd, and boot image.
     #[arg(long, value_name = "PATH")]
     work_dir: Option<PathBuf>,
-    /// Number of jobs for the kernel build.
+    /// Number of jobs for kernel make invocations.
     #[arg(short = 'j', long)]
     jobs: Option<usize>,
+    /// Existing modules_install root to use instead of running `make modules_install`.
+    #[arg(long, value_name = "PATH")]
+    modules_install_dir: Option<PathBuf>,
     /// Skip `make Image.gz dtbs modules` and use existing build artifacts.
     #[arg(long)]
     no_build: bool,
@@ -303,6 +306,7 @@ fn prepare_kernel_artifacts(
 ) -> Result<KernelArtifacts> {
     let dtb_target = format!("{}.dtb", profile.devicetree_name.trim_start_matches('/'));
     let build_root = build_dir.unwrap_or(kernel_tree);
+    let jobs = args.jobs.unwrap_or_else(parallel_jobs);
     let config_changed = repair_kernel_config(kernel_tree, build_dir, &args.arch, args.serial)?;
     let should_build = !args.no_build || config_changed;
     if config_changed && args.no_build {
@@ -311,7 +315,7 @@ fn prepare_kernel_artifacts(
     if should_build {
         let mut build = make_command(kernel_tree, build_dir, &args.arch)?;
         build
-            .arg(format!("-j{}", args.jobs.unwrap_or_else(parallel_jobs)))
+            .arg(format!("-j{jobs}"))
             .arg("Image.gz")
             .arg(&dtb_target)
             .arg("modules");
@@ -319,18 +323,32 @@ fn prepare_kernel_artifacts(
     }
 
     let release = kernel_release(kernel_tree, build_dir, &args.arch)?;
-    let config_hash = config_fingerprint(build_root)?;
-    let install_root = work_dir.join("modules-install").join(format!(
-        "{}-config-{config_hash}",
-        sanitize_path_component(&release)
-    ));
-    replace_dir(&install_root)?;
-    let mut install = make_command(kernel_tree, build_dir, &args.arch)?;
-    install
-        .arg("modules_install")
-        .arg(format!("INSTALL_MOD_PATH={}", install_root.display()));
-    run_command(install, "make modules_install")?;
-    run_depmod(&install_root, &release)?;
+    let installed_modules = if let Some(path) = args.modules_install_dir.as_deref() {
+        let install_root = canonical_dir(path, "modules_install directory")?;
+        let installed_modules = install_root.join("lib/modules");
+        let release_modules = installed_modules.join(&release);
+        ensure!(
+            release_modules.is_dir(),
+            "modules install directory does not contain {}",
+            release_modules.display()
+        );
+        installed_modules
+    } else {
+        let config_hash = config_fingerprint(build_root)?;
+        let install_root = work_dir.join("modules-install").join(format!(
+            "{}-config-{config_hash}",
+            sanitize_path_component(&release)
+        ));
+        replace_dir(&install_root)?;
+        let mut install = make_command(kernel_tree, build_dir, &args.arch)?;
+        install
+            .arg(format!("-j{jobs}"))
+            .arg("modules_install")
+            .arg(format!("INSTALL_MOD_PATH={}", install_root.display()));
+        run_command(install, "make modules_install")?;
+        run_depmod(&install_root, &release)?;
+        install_root.join("lib/modules")
+    };
 
     let image = build_root.join(format!("arch/{}/boot/Image.gz", args.arch));
     let dtb = build_root
@@ -343,7 +361,7 @@ fn prepare_kernel_artifacts(
         image,
         dtb,
         release,
-        installed_modules: install_root.join("lib/modules"),
+        installed_modules,
     })
 }
 
