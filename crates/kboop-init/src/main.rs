@@ -2,6 +2,8 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::thread;
@@ -17,7 +19,7 @@ use gadgetry_most_foul::{
 };
 use kboop_common::{
     INIT_CONFIG_PATH, InitConfig, MODULE_LOAD_PLAN_PATH, SMOO_EXPORT_MAP_PATH, SMOO_STATE_PATH,
-    SmooExportMap,
+    SYSTEMD_CREDENTIALS_DIR, SmooExportMap,
 };
 
 const CORE_DIRS: &[&str] = &["/proc", "/sys", "/dev", "/run"];
@@ -86,6 +88,7 @@ fn run_pid1() -> Result<()> {
         .context("wait for smoo exported block devices")?;
 
     mount_final_root(&config, &rootfs_dev, &modules_dev).context("mount final root")?;
+    stage_systemd_credentials(&config).context("stage systemd credentials")?;
     switch_root().context("switch root")?;
     exec_init().context("exec distro init")?;
     Ok(())
@@ -94,6 +97,49 @@ fn run_pid1() -> Result<()> {
 fn read_init_config() -> Result<InitConfig> {
     let data = fs::read(INIT_CONFIG_PATH).with_context(|| format!("read {INIT_CONFIG_PATH}"))?;
     serde_json::from_slice(&data).with_context(|| format!("parse {INIT_CONFIG_PATH}"))
+}
+
+fn stage_systemd_credentials(config: &InitConfig) -> Result<()> {
+    if config.systemd_credentials.is_empty() {
+        return Ok(());
+    }
+
+    let credentials_dir =
+        Path::new("/sysroot").join(SYSTEMD_CREDENTIALS_DIR.trim_start_matches('/'));
+    fs::create_dir_all(&credentials_dir)
+        .with_context(|| format!("create {}", credentials_dir.display()))?;
+    for (name, value) in &config.systemd_credentials {
+        ensure_credential_name(name)?;
+        let path = credentials_dir.join(name);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o400)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        file.write_all(value.as_bytes())
+            .with_context(|| format!("write {}", path.display()))?;
+    }
+
+    log_line(&format!(
+        "kboop-init: staged {} systemd credentials in {}",
+        config.systemd_credentials.len(),
+        credentials_dir.display()
+    ));
+    Ok(())
+}
+
+fn ensure_credential_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty(),
+        "systemd credential name must not be empty"
+    );
+    ensure!(
+        name != "." && name != ".." && !name.contains('/') && !name.contains('\0'),
+        "invalid systemd credential name: {name:?}"
+    );
+    Ok(())
 }
 
 fn mount_core_vfs() -> Result<()> {
@@ -542,10 +588,10 @@ fn exec_init() -> Result<()> {
     ] {
         if Path::new(init).exists() {
             log_line(&format!("kboop-init: exec {init}"));
-            let init_c = CString::new(init).unwrap();
-            let argv = [init_c.as_ptr(), std::ptr::null()];
-            unsafe { libc::execv(init_c.as_ptr(), argv.as_ptr()) };
-            return Err(io::Error::last_os_error()).with_context(|| format!("exec {init}"));
+            let err = Command::new(init)
+                .env("CREDENTIALS_DIRECTORY", SYSTEMD_CREDENTIALS_DIR)
+                .exec();
+            return Err(err).with_context(|| format!("exec {init}"));
         }
     }
     bail!("no distro init found")

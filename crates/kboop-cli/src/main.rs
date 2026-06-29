@@ -36,6 +36,7 @@ use tracing::{debug, info, warn};
 const DEFAULT_ARCH: &str = "arm64";
 const DEFAULT_DEVICE_PROFILE: &str = "oneplus-fajita";
 const DEFAULT_BLOCK_SIZE: u32 = 4096;
+const ROOT_PASSWORD_CREDENTIAL: &str = "passwd.plaintext-password.root";
 const INIT_TARGET: &str = "aarch64-unknown-linux-musl";
 const INIT_PACKAGE: &str = "kboop-init";
 const INIT_BINARY: &str = "kboop-init";
@@ -116,6 +117,9 @@ struct Args {
     /// Extra kernel cmdline arguments to append to the boot image.
     #[arg(long, value_name = "ARGS")]
     cmdline: Vec<String>,
+    /// Root password to pass through as a systemd credential.
+    #[arg(long, value_name = "PASSWORD")]
+    root_password: Option<String>,
     /// Write boot.img here. Defaults to <work-dir>/boot.img.
     #[arg(long, value_name = "PATH")]
     boot_image: Option<PathBuf>,
@@ -264,6 +268,7 @@ async fn prepare(args: &Args) -> Result<PreparedKboop> {
     let build_root = build_dir.as_deref().unwrap_or(kernel_tree.as_path());
     let work_dir = resolve_work_dir(build_root, args.work_dir.as_deref())?;
     fs::create_dir_all(&work_dir).with_context(|| format!("create {}", work_dir.display()))?;
+    let systemd_credentials = systemd_credentials_from_host(args.root_password.as_deref());
 
     let profile = load_device_profile(&args.device_profile)?;
     let artifacts = prepare_kernel_artifacts(
@@ -278,7 +283,13 @@ async fn prepare(args: &Args) -> Result<PreparedKboop> {
         Some(path) => canonical_file(path, "kboop-init binary")?,
         None => build_kboop_init()?,
     };
-    let initrd = build_initrd(args, &profile, &artifacts, &init_binary)?;
+    let initrd = build_initrd(
+        args,
+        &profile,
+        &artifacts,
+        &init_binary,
+        &systemd_credentials,
+    )?;
     let boot_image = args
         .boot_image
         .clone()
@@ -620,6 +631,7 @@ fn build_initrd(
     profile: &DeviceProfile,
     artifacts: &KernelArtifacts,
     init_binary: &Path,
+    systemd_credentials: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>> {
     let (vendor, product) = profile_fastboot_vid_pid(profile)?;
     let mut config = InitConfig::new(&artifacts.release, vendor, product);
@@ -628,6 +640,7 @@ fn build_initrd(
     config.smoo_max_io_bytes = Some(args.smoo_max_io_bytes);
     config.serial_enabled = args.serial;
     config.usb_serial = args.usb_serial.clone();
+    config.systemd_credentials = systemd_credentials.clone();
 
     let modules_root = artifacts.installed_modules.join(&artifacts.release);
     let metadata = read_module_metadata(&modules_root)?;
@@ -718,6 +731,116 @@ fn write_boot_image(
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     fs::write(output, boot_image).with_context(|| format!("write boot image {}", output.display()))
+}
+
+fn systemd_credentials_from_host(root_password: Option<&str>) -> BTreeMap<String, String> {
+    let locale = detect_locale().unwrap_or_else(|| "en_US.UTF-8".to_string());
+    let locale_messages = detect_locale_messages().unwrap_or_else(|| locale.clone());
+    let keymap = detect_keymap().unwrap_or_else(|| "us".to_string());
+    let timezone = detect_timezone().unwrap_or_else(|| "UTC".to_string());
+
+    let mut credentials = BTreeMap::new();
+    push_nonempty_credential(&mut credentials, "firstboot.locale", &locale);
+    push_nonempty_credential(
+        &mut credentials,
+        "firstboot.locale-messages",
+        &locale_messages,
+    );
+    push_nonempty_credential(&mut credentials, "firstboot.keymap", &keymap);
+    push_nonempty_credential(&mut credentials, "firstboot.timezone", &timezone);
+    if let Some(root_password) = root_password {
+        credentials.insert(
+            ROOT_PASSWORD_CREDENTIAL.to_string(),
+            root_password.to_string(),
+        );
+    }
+    credentials
+}
+
+fn push_nonempty_credential(credentials: &mut BTreeMap<String, String>, name: &str, value: &str) {
+    let value = value.trim();
+    if !value.is_empty() {
+        credentials.insert(name.to_string(), value.to_string());
+    }
+}
+
+fn detect_locale() -> Option<String> {
+    locale_from_env_or_file("LC_ALL").or_else(|| locale_from_env_or_file("LANG"))
+}
+
+fn detect_locale_messages() -> Option<String> {
+    locale_from_env_or_file("LC_MESSAGES")
+        .or_else(|| locale_from_env_or_file("LC_ALL"))
+        .or_else(|| locale_from_env_or_file("LANG"))
+}
+
+fn locale_from_env_or_file(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .and_then(nonempty)
+        .or_else(|| read_key_from_file(Path::new("/etc/locale.conf"), key))
+}
+
+fn detect_keymap() -> Option<String> {
+    read_key_from_file(Path::new("/etc/vconsole.conf"), "KEYMAP")
+        .or_else(|| read_key_from_file(Path::new("/etc/default/keyboard"), "XKBLAYOUT"))
+        .map(|s| s.split(',').next().unwrap_or(&s).trim().to_string())
+        .and_then(nonempty)
+}
+
+fn detect_timezone() -> Option<String> {
+    if let Some(tz) = read_timezone_from_localtime() {
+        return Some(tz);
+    }
+    if let Ok(tz) = fs::read_to_string("/etc/timezone")
+        && let Some(tz) = nonempty(tz)
+    {
+        return Some(tz);
+    }
+    env::var("TZ").ok().and_then(nonempty)
+}
+
+fn read_timezone_from_localtime() -> Option<String> {
+    let target = fs::read_link("/etc/localtime").ok()?;
+    let target = if target.is_absolute() {
+        target
+    } else {
+        Path::new("/etc").join(target)
+    };
+    let target = target.to_string_lossy();
+    let marker = "zoneinfo/";
+    let idx = target.find(marker)? + marker.len();
+    nonempty(target[idx..].to_string())
+}
+
+fn read_key_from_file(path: &Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim() != key {
+            continue;
+        }
+        let v = v.trim().trim_matches('"').trim_matches('\'');
+        if let Some(v) = nonempty(v.to_string()) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn nonempty(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 async fn fastboot_boot(profile: &DeviceProfile, boot_image: &Path, wait: Duration) -> Result<()> {

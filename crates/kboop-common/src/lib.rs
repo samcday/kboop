@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 pub const ROOTFS_EXPORT_ID: u32 = 0x6b62_0001;
@@ -5,6 +7,7 @@ pub const MODULES_EXPORT_ID: u32 = 0x6b62_0002;
 
 pub const INIT_CONFIG_PATH: &str = "/etc/kboop/config.json";
 pub const MODULE_LOAD_PLAN_PATH: &str = "/etc/kboop/modules-load";
+pub const SYSTEMD_CREDENTIALS_DIR: &str = "/etc/kboop/credentials";
 pub const SMOO_STATE_PATH: &str = "/run/smoo/state.json";
 pub const SMOO_EXPORT_MAP_PATH: &str = "/run/smoo/exports.json";
 pub const DEFAULT_USB_SERIAL: &str = "kboop";
@@ -24,6 +27,8 @@ pub struct InitConfig {
     pub smoo_max_io_bytes: Option<usize>,
     pub serial_enabled: bool,
     pub usb_serial: String,
+    #[serde(default)]
+    pub systemd_credentials: BTreeMap<String, String>,
 }
 
 impl InitConfig {
@@ -46,6 +51,7 @@ impl InitConfig {
             smoo_max_io_bytes: Some(1024 * 1024),
             serial_enabled: true,
             usb_serial: DEFAULT_USB_SERIAL.to_string(),
+            systemd_credentials: BTreeMap::new(),
         }
     }
 }
