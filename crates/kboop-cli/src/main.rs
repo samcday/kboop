@@ -16,16 +16,17 @@ use clap::Parser;
 use fastboop_core::fastboot::{FastbootSession, profile_matches_vid_pid};
 use fastboop_core::{
     BootImageBuilder, BootImageComponents, DeviceEvent, DeviceHandle as _, DeviceProfile,
-    DeviceWatcher as _, FastbootBoot, profile_filters,
+    DeviceWatcher as _, FastbootBoot, detect_rootfs_kind, profile_filters,
 };
 use fastboop_environment_std::{
-    NativeSmooExport, SmooHostEvent, SmooHostOptions, channel_matching_pool, resolve_devpro_dirs,
-    resolve_profile_in_pool, run_native_smoo_host_exports,
+    NativeSmooExport, SmooHostEvent, SmooHostOptions, Stage0RootfsProvider, channel_matching_pool,
+    resolve_devpro_dirs, resolve_profile_in_pool, run_native_smoo_host_exports,
 };
 use fastboop_fastboot_rusb::{DeviceWatcher, FastbootRusb, RusbDeviceHandle};
 use flate2::{Compression, write::GzEncoder};
 use gibblox_core::{BlockReader, block_identity_string};
 use gibblox_file::FileReader;
+use gobblytes_core::Filesystem;
 use kboop_common::{
     DEFAULT_USB_SERIAL, INIT_CONFIG_PATH, InitConfig, MODULE_LOAD_PLAN_PATH, MODULES_EXPORT_ID,
     ROOTFS_EXPORT_ID,
@@ -40,6 +41,10 @@ const ROOT_PASSWORD_CREDENTIAL: &str = "passwd.plaintext-password.root";
 const INIT_TARGET: &str = "aarch64-unknown-linux-musl";
 const INIT_PACKAGE: &str = "kboop-init";
 const INIT_BINARY: &str = "kboop-init";
+const ROOTFS_READER_BLOCK_SIZE: u32 = 512;
+const SELINUX_CONFIG_PATH: &str = "/etc/selinux/config";
+const DEFAULT_SELINUX_TYPE: &str = "targeted";
+const ROOTFS_FILE_CONTEXTS_CACHE: &str = "rootfs-file_contexts";
 const BASE_EARLY_MODULES: &[&str] = &[
     "configfs",
     "libcomposite",
@@ -271,11 +276,11 @@ async fn prepare(args: &Args) -> Result<PreparedKboop> {
     let build_root = build_dir.as_deref().unwrap_or(kernel_tree.as_path());
     let work_dir = resolve_work_dir(build_root, args.work_dir.as_deref())?;
     fs::create_dir_all(&work_dir).with_context(|| format!("create {}", work_dir.display()))?;
-    let modules_file_contexts = args
-        .modules_file_contexts
-        .as_deref()
-        .map(|path| canonical_file(path, "modules SELinux file_contexts"))
-        .transpose()?;
+    let modules_file_contexts = if let Some(path) = args.modules_file_contexts.as_deref() {
+        Some(canonical_file(path, "modules SELinux file_contexts")?)
+    } else {
+        auto_modules_file_contexts(&rootfs, &work_dir).await
+    };
     let systemd_credentials = systemd_credentials_from_host(args.root_password.as_deref());
 
     let profile = load_device_profile(&args.device_profile)?;
@@ -547,6 +552,136 @@ fn kconfig_value_label(value: KconfigValue) -> &'static str {
         KconfigValue::Disabled => "n",
         KconfigValue::Unset => "unset",
     }
+}
+
+async fn auto_modules_file_contexts(rootfs: &Path, work_dir: &Path) -> Option<PathBuf> {
+    match try_auto_modules_file_contexts(rootfs, work_dir).await {
+        Ok(file_contexts) => file_contexts,
+        Err(err) => {
+            warn!(rootfs = %rootfs.display(), error = ?err, "could not auto-detect SELinux file_contexts from rootfs");
+            None
+        }
+    }
+}
+
+async fn try_auto_modules_file_contexts(rootfs: &Path, work_dir: &Path) -> Result<Option<PathBuf>> {
+    let reader = FileReader::open(rootfs, ROOTFS_READER_BLOCK_SIZE)
+        .map_err(|err| anyhow!("open rootfs reader {}: {err}", rootfs.display()))?;
+    let image_size_bytes = fs::metadata(rootfs)
+        .with_context(|| format!("stat {}", rootfs.display()))?
+        .len();
+    let reader: Arc<dyn BlockReader> = Arc::new(reader);
+    let Some(kind) = detect_rootfs_kind(reader.as_ref())
+        .await
+        .map_err(|err| anyhow!("detect rootfs filesystem kind: {err}"))?
+    else {
+        debug!(rootfs = %rootfs.display(), "rootfs filesystem is not supported for SELinux file_contexts auto-detection");
+        return Ok(None);
+    };
+    let rootfs = Stage0RootfsProvider::open(kind, reader, image_size_bytes)
+        .await
+        .map_err(|err| anyhow!("open rootfs filesystem: {err}"))?;
+
+    let selinux_type = read_selinux_type_from_rootfs(&rootfs).await?;
+    for path in selinux_file_context_paths(selinux_type.as_deref()) {
+        let exists = rootfs
+            .exists(&path)
+            .await
+            .map_err(|err| anyhow!("check rootfs path {path}: {err}"))?;
+        if !exists {
+            continue;
+        }
+
+        let file_contexts = rootfs
+            .read_all(&path)
+            .await
+            .map_err(|err| anyhow!("read rootfs path {path}: {err}"))?;
+        let output = work_dir.join(ROOTFS_FILE_CONTEXTS_CACHE);
+        fs::write(&output, file_contexts).with_context(|| format!("write {}", output.display()))?;
+        info!(rootfs_path = %path, file_contexts = %output.display(), "using SELinux file_contexts from rootfs");
+        return Ok(Some(output));
+    }
+
+    debug!("rootfs does not contain SELinux file_contexts");
+    Ok(None)
+}
+
+async fn read_selinux_type_from_rootfs(rootfs: &Stage0RootfsProvider) -> Result<Option<String>> {
+    let exists = rootfs
+        .exists(SELINUX_CONFIG_PATH)
+        .await
+        .map_err(|err| anyhow!("check rootfs path {SELINUX_CONFIG_PATH}: {err}"))?;
+    if !exists {
+        return Ok(None);
+    }
+
+    let config = rootfs
+        .read_all(SELINUX_CONFIG_PATH)
+        .await
+        .map_err(|err| anyhow!("read rootfs path {SELINUX_CONFIG_PATH}: {err}"))?;
+    Ok(parse_selinux_type(&String::from_utf8_lossy(&config)))
+}
+
+fn parse_selinux_type(config: &str) -> Option<String> {
+    for line in config.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "SELINUXTYPE" {
+            continue;
+        }
+
+        let value = selinux_config_value(value);
+        if is_valid_selinux_type(value) {
+            return Some(value.to_string());
+        }
+    }
+    None
+}
+
+fn selinux_config_value(value: &str) -> &str {
+    let value = value.trim();
+    let Some(first) = value.chars().next() else {
+        return value;
+    };
+    if matches!(first, '"' | '\'') {
+        let rest = &value[first.len_utf8()..];
+        return rest
+            .split_once(first)
+            .map_or(rest, |(before_quote, _)| before_quote)
+            .trim();
+    }
+    value
+        .split_once('#')
+        .map_or(value, |(before_comment, _)| before_comment)
+        .trim()
+}
+
+fn is_valid_selinux_type(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn selinux_file_context_paths(selinux_type: Option<&str>) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(selinux_type) = selinux_type.filter(|value| !value.is_empty()) {
+        paths.push(format!(
+            "/etc/selinux/{selinux_type}/contexts/files/file_contexts"
+        ));
+    }
+    if selinux_type != Some(DEFAULT_SELINUX_TYPE) {
+        paths.push(format!(
+            "/etc/selinux/{DEFAULT_SELINUX_TYPE}/contexts/files/file_contexts"
+        ));
+    }
+    paths
 }
 
 fn config_fingerprint(build_root: &Path) -> Result<String> {
@@ -1668,5 +1803,37 @@ mod tests {
         let modules = collect_early_module_plan(&metadata, false, &["foo-bar".to_string()]);
 
         assert_eq!(modules, ["extra/baz.ko", "extra/foo-bar.ko"]);
+    }
+
+    #[test]
+    fn parses_selinux_type_from_config() {
+        let config = r#"
+            #SELINUXTYPE=ignored
+            SELINUX=enforcing
+            SELINUXTYPE="mls" # trailing comment
+        "#;
+
+        assert_eq!(parse_selinux_type(config).as_deref(), Some("mls"));
+    }
+
+    #[test]
+    fn rejects_invalid_selinux_type() {
+        assert_eq!(parse_selinux_type("SELINUXTYPE=../../bad"), None);
+        assert_eq!(parse_selinux_type("SELINUXTYPE="), None);
+    }
+
+    #[test]
+    fn selinux_file_context_paths_fall_back_to_targeted() {
+        assert_eq!(
+            selinux_file_context_paths(Some("mls")),
+            [
+                "/etc/selinux/mls/contexts/files/file_contexts".to_string(),
+                "/etc/selinux/targeted/contexts/files/file_contexts".to_string(),
+            ]
+        );
+        assert_eq!(
+            selinux_file_context_paths(None),
+            ["/etc/selinux/targeted/contexts/files/file_contexts".to_string()]
+        );
     }
 }

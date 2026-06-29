@@ -17,6 +17,7 @@ fastboop-fastboot-rusb = { workspace = true }
 flate2 = { workspace = true }
 gibblox-core = { workspace = true }
 gibblox-file = { workspace = true }
+gobblytes-core = { workspace = true }
 kboop-common = { workspace = true }
 libc = { workspace = true }
 serde_json = { workspace = true }

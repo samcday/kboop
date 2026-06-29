@@ -16,6 +16,7 @@ anyhow = "1.0.100"
 clap = { version = "4.5.21", features = ["derive", "env"] }
 gibblox-core = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
 gibblox-file = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
+gobblytes-core = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
 fastboop-core = { git = "https://github.com/samcday/fastboop.git", rev = "4ac8521e891871f5999e211df0e31efa046c834b" }
 fastboop-environment-std = { git = "https://github.com/samcday/fastboop.git", rev = "4ac8521e891871f5999e211df0e31efa046c834b" }
 fastboop-fastboot-rusb = { git = "https://github.com/samcday/fastboop.git", rev = "4ac8521e891871f5999e211df0e31efa046c834b" }
