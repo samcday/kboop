@@ -105,6 +105,9 @@ struct Args {
     /// Existing modules_install root to use instead of running `make modules_install`.
     #[arg(long, value_name = "PATH")]
     modules_install_dir: Option<PathBuf>,
+    /// SELinux file_contexts file to label the generated modules EROFS image.
+    #[arg(long, value_name = "PATH")]
+    modules_file_contexts: Option<PathBuf>,
     /// Skip `make Image.gz dtbs modules` and use existing build artifacts.
     #[arg(long)]
     no_build: bool,
@@ -268,6 +271,11 @@ async fn prepare(args: &Args) -> Result<PreparedKboop> {
     let build_root = build_dir.as_deref().unwrap_or(kernel_tree.as_path());
     let work_dir = resolve_work_dir(build_root, args.work_dir.as_deref())?;
     fs::create_dir_all(&work_dir).with_context(|| format!("create {}", work_dir.display()))?;
+    let modules_file_contexts = args
+        .modules_file_contexts
+        .as_deref()
+        .map(|path| canonical_file(path, "modules SELinux file_contexts"))
+        .transpose()?;
     let systemd_credentials = systemd_credentials_from_host(args.root_password.as_deref());
 
     let profile = load_device_profile(&args.device_profile)?;
@@ -278,7 +286,8 @@ async fn prepare(args: &Args) -> Result<PreparedKboop> {
         &work_dir,
         &profile,
     )?;
-    let modules_image = build_modules_image(&work_dir, &artifacts)?;
+    let modules_image =
+        build_modules_image(&work_dir, &artifacts, modules_file_contexts.as_deref())?;
     let init_binary = match args.init.as_deref() {
         Some(path) => canonical_file(path, "kboop-init binary")?,
         None => build_kboop_init()?,
@@ -573,7 +582,11 @@ fn run_depmod(install_root: &Path, release: &str) -> Result<()> {
     run_command(depmod, "depmod installed modules")
 }
 
-fn build_modules_image(work_dir: &Path, artifacts: &KernelArtifacts) -> Result<PathBuf> {
+fn build_modules_image(
+    work_dir: &Path,
+    artifacts: &KernelArtifacts,
+    file_contexts: Option<&Path>,
+) -> Result<PathBuf> {
     let source = artifacts.installed_modules.join(&artifacts.release);
     ensure!(
         source.is_dir(),
@@ -599,7 +612,13 @@ fn build_modules_image(work_dir: &Path, artifacts: &KernelArtifacts) -> Result<P
         Err(err) => return Err(err).with_context(|| format!("remove {}", image.display())),
     }
     let mut mkfs = Command::new("mkfs.erofs");
-    mkfs.arg("--quiet").arg(&image).arg(&erofs_root);
+    mkfs.arg("--quiet");
+    if let Some(file_contexts) = file_contexts {
+        mkfs.arg("--file-contexts")
+            .arg(file_contexts)
+            .arg("--mount-point=/");
+    }
+    mkfs.arg(&image).arg(&erofs_root);
     run_command(mkfs, "mkfs.erofs modules image")?;
     ensure_aligned_file(&image, DEFAULT_BLOCK_SIZE).context("validate modules image")?;
     Ok(image)
