@@ -1,8 +1,8 @@
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -22,6 +22,8 @@ use kboop_common::{
     SYSTEMD_CREDENTIALS_DIR, SmooExportMap,
 };
 
+mod resident;
+
 const CORE_DIRS: &[&str] = &["/proc", "/sys", "/dev", "/run"];
 const MODULE_INIT_COMPRESSED_FILE: libc::c_int = 4;
 const SMOO_SUBCLASS: u8 = 0x53;
@@ -31,7 +33,13 @@ const FASTBOOT_PROTOCOL: u8 = 0x03;
 const SMOO_FFS_DIR_ENV: &str = "KBOOP_SMOO_FFS_DIR";
 
 fn main() {
-    let result = if std::env::args().any(|arg| arg == "--smoo-child") {
+    let result = if std::env::args().any(|arg| arg == "--console-keeper") {
+        // Keep UART RX open through systemd startup after resident mode stops smoo.
+        // No reader consumes console input; serial SysRq remains available.
+        loop {
+            thread::sleep(Duration::from_secs(60));
+        }
+    } else if std::env::args().any(|arg| arg == "--smoo-child") {
         run_smoo_child()
     } else if std::env::args().any(|arg| arg == "--serial-daemon") {
         run_serial_daemon()
@@ -58,6 +66,14 @@ fn run_pid1() -> Result<()> {
     mount_core_vfs().context("mount core virtual filesystems")?;
     let config = read_init_config().context("read init config")?;
     load_initrd_modules().context("load initrd modules")?;
+    match reopen_console_stdio(Path::new("/dev/console")) {
+        Ok(()) => log_line(
+            "kboop-init: reopened console after early modules; stdio inherited by smoo and distro init",
+        ),
+        Err(err) => log_line(&format!(
+            "kboop-init: console unavailable after early modules: {err:#}"
+        )),
+    }
 
     if !wait_for_udc(Duration::from_secs(15))? {
         bail!("timed out waiting for USB device controller");
@@ -76,7 +92,7 @@ fn run_pid1() -> Result<()> {
         .registration
         .bind(Some(&udc))
         .context("bind gadget to UDC")?;
-    if config.serial_enabled {
+    if config.serial_enabled && config.resident_root.is_none() {
         if let Err(err) = spawn_serial_daemon() {
             log_line(&format!(
                 "kboop-init: failed to spawn serial daemon: {err:#}"
@@ -87,7 +103,39 @@ fn run_pid1() -> Result<()> {
     let (rootfs_dev, modules_dev) = wait_for_exports(&config, &mut smoo_child)
         .context("wait for smoo exported block devices")?;
 
-    mount_final_root(&config, &rootfs_dev, &modules_dev).context("mount final root")?;
+    if let Some(resident_config) = &config.resident_root {
+        let keep_bootstrap = resident::keep_bootstrap_from_cmdline(
+            &fs::read_to_string("/proc/cmdline").context("read resident diagnostic cmdline")?,
+        )?;
+        let images = resident::prepare(resident_config, &rootfs_dev, &modules_dev)
+            .context("prepare resident root")?;
+        mount_final_root(&config, &images.rootfs_device, &images.modules_device)
+            .context("mount verified resident root")?;
+        // Only release USB once both verified loop images have mounted successfully.
+        // The diagnostic retains exactly this bootstrap, while root stays on RAM loops.
+        if !keep_bootstrap {
+            gadget_guard
+                .registration
+                .bind(None)
+                .context("unbind smoo gadget")?;
+            terminate_child(&mut smoo_child).context("stop resident bootstrap smoo child")?;
+            gadget_guard
+                .registration
+                .remove()
+                .context("remove bootstrap USB gadget")?;
+        }
+        let keeper = Command::new("/init")
+            .arg("--console-keeper")
+            .spawn()
+            .context("retain UART console for resident SysRq")?;
+        log_line(&format!(
+            "kboop-init: UART console keeper pid={}",
+            keeper.id()
+        ));
+        resident::publish(resident_config, &images, !keep_bootstrap)?;
+    } else {
+        mount_final_root(&config, &rootfs_dev, &modules_dev).context("mount final root")?;
+    }
     stage_systemd_credentials(&config).context("stage systemd credentials")?;
     switch_root().context("switch root")?;
     exec_init().context("exec distro init")?;
@@ -99,13 +147,58 @@ fn read_init_config() -> Result<InitConfig> {
     serde_json::from_slice(&data).with_context(|| format!("parse {INIT_CONFIG_PATH}"))
 }
 
+fn reopen_console_stdio(path: &Path) -> io::Result<()> {
+    // The kernel's initial console open can precede a modular UART driver.
+    // Open again after module loading so the tty's RX path (including serial
+    // SysRq) is active even if distro init later stalls during policy loading.
+    // O_NONBLOCK avoids waiting for carrier on a console that is not ready.
+    let initial = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(path)?;
+
+    // A missing initial console can leave fd 0, 1, or 2 unused. Move our owned
+    // source above stdio before dropping it: otherwise File's destructor could
+    // close a newly attached stream. dup2 then also reliably clears CLOEXEC.
+    let source = unsafe { libc::fcntl(initial.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if source < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let console = unsafe { File::from_raw_fd(source) };
+    drop(initial);
+    let flags = unsafe { libc::fcntl(console.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe {
+            libc::fcntl(
+                console.as_raw_fd(),
+                libc::F_SETFL,
+                flags & !libc::O_NONBLOCK,
+            )
+        } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    for stream in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        if unsafe { libc::dup2(console.as_raw_fd(), stream) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // Command inherits stdio, so smoo retains an open console even if systemd
+    // closes its own streams. No reader consumes UART input in this process.
+    Ok(())
+}
+
 fn stage_systemd_credentials(config: &InitConfig) -> Result<()> {
+    stage_systemd_credentials_at(config, Path::new("/sysroot"))
+}
+
+fn stage_systemd_credentials_at(config: &InitConfig, root: &Path) -> Result<()> {
     if config.systemd_credentials.is_empty() {
         return Ok(());
     }
 
-    let credentials_dir =
-        Path::new("/sysroot").join(SYSTEMD_CREDENTIALS_DIR.trim_start_matches('/'));
+    let credentials_dir = root.join(SYSTEMD_CREDENTIALS_DIR.trim_start_matches('/'));
     fs::create_dir_all(&credentials_dir)
         .with_context(|| format!("create {}", credentials_dir.display()))?;
     for (name, value) in &config.systemd_credentials {
@@ -460,7 +553,7 @@ fn wait_for_exports(config: &InitConfig, child: &mut Child) -> Result<(String, S
         }
 
         if last_log.elapsed() >= Duration::from_secs(5) {
-            log_line("kboop-init: waiting for smoo exports");
+            log_line("kboop-init: waiting for smoo exports and readable block devices");
             last_log = Instant::now();
         }
 
@@ -470,14 +563,55 @@ fn wait_for_exports(config: &InitConfig, child: &mut Child) -> Result<(String, S
                 map.devnode_for_export(config.rootfs_export_id),
                 map.devnode_for_export(config.modules_export_id),
             )
-            && Path::new(rootfs).exists()
-            && Path::new(modules).exists()
+            && export_devices_ready(rootfs, modules, probe_export_device)?
         {
             return Ok((rootfs.to_string(), modules.to_string()));
         }
 
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn probe_export_device(path: &Path) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.file_type().is_block_device() {
+        return Err(io::Error::other("export path is not a block device"));
+    }
+    Ok(())
+}
+
+fn export_devices_ready(
+    rootfs: &str,
+    modules: &str,
+    mut probe: impl FnMut(&Path) -> io::Result<()>,
+) -> Result<bool> {
+    // smoo publishes assigned device IDs while start_dev is still asynchronous.
+    // A devtmpfs node can exist before disk_live(), when block open returns
+    // ENXIO. Probe both exports before mounting, within the caller's existing
+    // deadline and child-exit checks; filesystem mount errors are never retried.
+    let mut ready = true;
+    for path in [rootfs, modules] {
+        match probe(Path::new(path)) {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    // ENOENT covers delayed node creation; EINTR is an
+                    // interrupted probe, not evidence of a broken export.
+                    Some(libc::ENOENT | libc::ENXIO | libc::EINTR)
+                ) =>
+            {
+                ready = false;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("open smoo export {path} read-only"));
+            }
+        }
+    }
+    Ok(ready)
 }
 
 fn mount_final_root(config: &InitConfig, rootfs_dev: &str, modules_dev: &str) -> Result<()> {
@@ -669,4 +803,163 @@ fn debug_shell() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const CONSOLE_TEST_PATH: &str = "KBOOP_TEST_CONSOLE_PATH";
+
+    #[test]
+    fn credentials_use_canonical_runtime_directory_with_private_values() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "kboop-credentials-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut config = InitConfig::new("test", 1, 2);
+        config
+            .systemd_credentials
+            .insert("firstboot.locale".into(), "C.UTF-8".into());
+        stage_systemd_credentials_at(&config, &root).unwrap();
+        let directory = root.join("run/credentials/@system");
+        assert!(directory.is_dir());
+        assert!(!directory.is_symlink());
+        let value = directory.join("firstboot.locale");
+        assert_eq!(fs::read_to_string(&value).unwrap(), "C.UTF-8");
+        assert_eq!(
+            fs::metadata(value).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        assert!(!root.join("etc").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn export_readiness_waits_for_both_openable_devices() {
+        let rootfs = "/dev/ublkb1";
+        let modules = "/dev/ublkb0";
+        for delayed in [rootfs, modules] {
+            // Existing map paths alone must not report readiness. Either disk
+            // can still be absent, not live, or have an interrupted open.
+            for errno in [libc::ENOENT, libc::ENXIO, libc::EINTR] {
+                let mut checked = Vec::new();
+                let ready = export_devices_ready(rootfs, modules, |path| {
+                    checked.push(path.to_owned());
+                    if path == Path::new(delayed) {
+                        Err(io::Error::from_raw_os_error(errno))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap();
+                assert!(!ready);
+                assert_eq!(checked, [PathBuf::from(rootfs), PathBuf::from(modules)]);
+            }
+        }
+        assert!(export_devices_ready(rootfs, modules, |_| Ok(())).unwrap());
+    }
+
+    #[test]
+    fn export_readiness_rejects_nontransient_failures() {
+        for errno in [libc::EACCES, libc::EIO, libc::EINVAL, libc::ENODEV] {
+            let err = export_devices_ready("/dev/ublkb1", "/dev/ublkb0", |_| {
+                Err(io::Error::from_raw_os_error(errno))
+            })
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+                Some(errno)
+            );
+            assert!(err.to_string().contains("/dev/ublkb1"));
+        }
+    }
+
+    #[test]
+    fn console_stdio_survives_initially_missing_fds_and_exec() {
+        let name = format!(
+            "kboop-console-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let path = std::env::temp_dir().join(name);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"input\n").unwrap();
+        drop(file);
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::console_stdio_child", "--nocapture"])
+            .env(CONSOLE_TEST_PATH, &path)
+            .status()
+            .unwrap();
+        let contents = fs::read_to_string(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(status.success());
+        assert!(
+            contents.starts_with("input\nstdout\nstderr\ninherited\n"),
+            "{contents:?}"
+        );
+    }
+
+    #[test]
+    fn console_stdio_child() {
+        let Some(path) = std::env::var_os(CONSOLE_TEST_PATH) else {
+            return;
+        };
+        // Only this isolated test subprocess loses its standard descriptors.
+        for stream in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+            unsafe { libc::close(stream) };
+        }
+        reopen_console_stdio(Path::new(&path)).unwrap();
+        let mut input = [0; 6];
+        io::stdin().read_exact(&mut input).unwrap();
+        assert_eq!(&input, b"input\n");
+        io::stdout().write_all(b"stdout\n").unwrap();
+        io::stderr().write_all(b"stderr\n").unwrap();
+        assert!(
+            Command::new("/bin/sh")
+                .args(["-c", "printf 'inherited\\n'"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+fn terminate_child(child: &mut Child) -> Result<()> {
+    if child.try_wait()?.is_some() {
+        return Ok(());
+    }
+    if unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) } < 0 {
+        return Err(io::Error::last_os_error()).context("signal smoo child");
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    child.kill().context("kill unresponsive smoo child")?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    bail!("smoo child did not exit after SIGKILL; resident handoff refused")
 }

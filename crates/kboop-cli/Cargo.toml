@@ -9,6 +9,7 @@ name = "kboop"
 path = "src/main.rs"
 
 [dependencies]
+abl-exorcist-assembler = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 fastboop-core = { workspace = true }
@@ -20,7 +21,9 @@ gibblox-file = { workspace = true }
 gobblytes-core = { workspace = true }
 kboop-common = { workspace = true }
 libc = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10.9"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
