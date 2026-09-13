@@ -7,13 +7,18 @@ pub const MODULES_EXPORT_ID: u32 = 0x6b62_0002;
 
 pub const INIT_CONFIG_PATH: &str = "/etc/kboop/config.json";
 pub const MODULE_LOAD_PLAN_PATH: &str = "/etc/kboop/modules-load";
-pub const SYSTEMD_CREDENTIALS_DIR: &str = "/etc/kboop/credentials";
+// Use systemd's canonical directory so PID 1 need not create a foreign-path
+// symlink after loading SELinux policy. /run also avoids copying up /etc before
+// the policy can assign labels to the writable root.
+pub const SYSTEMD_CREDENTIALS_DIR: &str = "/run/credentials/@system";
 pub const SMOO_STATE_PATH: &str = "/run/smoo/state.json";
 pub const SMOO_EXPORT_MAP_PATH: &str = "/run/smoo/exports.json";
 pub const DEFAULT_USB_SERIAL: &str = "kboop";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InitConfig {
+    #[serde(default)]
+    pub resident_root: Option<ResidentRootConfig>,
     pub kernel_release: String,
     pub rootfs_export_id: u32,
     pub modules_export_id: u32,
@@ -38,6 +43,7 @@ impl InitConfig {
         smoo_product_id: u16,
     ) -> Self {
         Self {
+            resident_root: None,
             kernel_release: kernel_release.into(),
             rootfs_export_id: ROOTFS_EXPORT_ID,
             modules_export_id: MODULES_EXPORT_ID,
@@ -79,4 +85,19 @@ impl SmooExportMap {
             .find(|record| record.export_id == export_id)
             .and_then(|record| record.devnode.as_deref())
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageIdentity {
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentRootConfig {
+    pub rootfs: ImageIdentity,
+    pub modules: ImageIdentity,
+    pub reserve_bytes: u64,
 }

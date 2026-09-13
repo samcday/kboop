@@ -12,11 +12,14 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use clap::Parser;
-use fastboop_core::fastboot::{FastbootSession, profile_matches_vid_pid};
+use clap::{Parser, ValueEnum};
+use fastboop_core::bootimg::build_android_bootimg;
+use fastboop_core::fastboot::{
+    FastbootProtocolError, FastbootSession, FastbootWire, Response, profile_matches_vid_pid,
+};
 use fastboop_core::{
-    BootImageBuilder, BootImageComponents, DeviceEvent, DeviceHandle as _, DeviceProfile,
-    DeviceWatcher as _, FastbootBoot, detect_rootfs_kind, profile_filters,
+    DeviceEvent, DeviceHandle as _, DeviceProfile, DeviceWatcher as _, detect_rootfs_kind,
+    join_cmdline, profile_filters,
 };
 use fastboop_environment_std::{
     NativeSmooExport, SmooHostEvent, SmooHostOptions, Stage0RootfsProvider, channel_matching_pool,
@@ -34,6 +37,10 @@ use kboop_common::{
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+mod kernel_bundle;
+use kboop_common::{ImageIdentity, ResidentRootConfig};
+mod prepared;
+
 const DEFAULT_ARCH: &str = "arm64";
 const DEFAULT_DEVICE_PROFILE: &str = "oneplus-fajita";
 const DEFAULT_BLOCK_SIZE: u32 = 4096;
@@ -42,6 +49,7 @@ const INIT_TARGET: &str = "aarch64-unknown-linux-musl";
 const INIT_PACKAGE: &str = "kboop-init";
 const INIT_BINARY: &str = "kboop-init";
 const ROOTFS_READER_BLOCK_SIZE: u32 = 512;
+const FASTBOOT_DOWNLOAD_CHUNK_BYTES: usize = 1024 * 1024;
 const SELINUX_CONFIG_PATH: &str = "/etc/selinux/config";
 const DEFAULT_SELINUX_TYPE: &str = "targeted";
 const ROOTFS_FILE_CONTEXTS_CACHE: &str = "rootfs-file_contexts";
@@ -87,8 +95,14 @@ const SERIAL_KCONFIGS: &[KconfigRequirement] = &[
 #[command(name = "kboop", version)]
 struct Args {
     /// Kernel-less EROFS rootfs image to serve as the final userspace.
-    #[arg(long, value_name = "PATH")]
-    rootfs: PathBuf,
+    #[arg(long, value_name = "PATH", required_unless_present = "prepared")]
+    rootfs: Option<PathBuf>,
+    /// Hash-verified prepared runtime manifest; skips all building and packaging.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["rootfs", "kernel_bundle", "kernel_tree", "build_dir", "arch", "work_dir", "jobs", "modules_install_dir", "modules_file_contexts", "no_build", "init", "early_modules", "cmdline", "root_password", "boot_image", "abl_exorcist", "abl_exorcist_mode", "ramdisk_offset", "resident_root"])]
+    prepared: Option<PathBuf>,
+    /// Validated prebuilt kernel bundle JSON; bypasses kernel tree, config, and make.
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["build_dir", "modules_install_dir", "jobs", "no_build"])]
+    kernel_bundle: Option<PathBuf>,
     /// Kernel tree to build. Defaults to the current directory.
     #[arg(long, default_value = ".", value_name = "PATH")]
     kernel_tree: PathBuf,
@@ -125,12 +139,24 @@ struct Args {
     /// Extra kernel cmdline arguments to append to the boot image.
     #[arg(long, value_name = "ARGS")]
     cmdline: Vec<String>,
+    /// Copy verified compressed rootfs/modules into RAM, then release USB before distro init.
+    #[arg(long)]
+    resident_root: bool,
     /// Root password to pass through as a systemd credential.
     #[arg(long, value_name = "PASSWORD")]
     root_password: Option<String>,
     /// Write boot.img here. Defaults to <work-dir>/boot.img.
     #[arg(long, value_name = "PATH")]
     boot_image: Option<PathBuf>,
+    /// ABL exorcist raw arm64 Image shim to wrap around the kernel.
+    #[arg(long = "abl-exorcist", value_name = "PATH")]
+    abl_exorcist: Option<PathBuf>,
+    /// ABLX placement: kernel wrapper, or shim kernel plus ABLX kernel/initrd ramdisk.
+    #[arg(long, value_enum, default_value_t = AblExorcistMode::Kernel, requires = "abl_exorcist")]
+    abl_exorcist_mode: AblExorcistMode,
+    /// Override Android v0-v2 ramdisk address offset from profile base (hex or decimal).
+    #[arg(long, value_name = "OFFSET", value_parser = parse_address_offset)]
+    ramdisk_offset: Option<u64>,
     /// Prepare artifacts but do not invoke fastboot or smoo hosting.
     #[arg(long)]
     no_boot: bool,
@@ -157,17 +183,80 @@ struct Args {
     smoo_max_io_bytes: usize,
 }
 
+#[derive(Debug)]
 struct PreparedKboop {
     rootfs: PathBuf,
     modules_image: PathBuf,
     boot_image: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum AblExorcistMode {
+    Kernel,
+    Ramdisk,
+}
+
+#[derive(Debug)]
 struct KernelArtifacts {
     image: PathBuf,
     dtb: PathBuf,
     release: String,
     installed_modules: PathBuf,
+}
+
+enum KernelSource {
+    Bundle(KernelArtifacts),
+    Build {
+        kernel_tree: PathBuf,
+        build_dir: Option<PathBuf>,
+    },
+}
+
+impl KernelSource {
+    fn resolve(args: &Args) -> Result<(Self, PathBuf)> {
+        if let Some(path) = &args.kernel_bundle {
+            let manifest = canonical_file(path, "kernel bundle manifest")?;
+            let artifacts = kernel_bundle::load(&manifest)?;
+            let work_dir = resolve_work_dir(manifest.parent().unwrap(), args.work_dir.as_deref())?;
+            return Ok((Self::Bundle(artifacts), work_dir));
+        }
+        let kernel_tree = canonical_dir(&args.kernel_tree, "kernel tree")?;
+        ensure!(
+            kernel_tree.join("Makefile").is_file(),
+            "missing kernel Makefile"
+        );
+        let build_dir = resolve_build_dir(&kernel_tree, args.build_dir.as_deref())?;
+        let build_root = build_dir.as_deref().unwrap_or(&kernel_tree);
+        let work_dir = resolve_work_dir(build_root, args.work_dir.as_deref())?;
+        Ok((
+            Self::Build {
+                kernel_tree,
+                build_dir,
+            },
+            work_dir,
+        ))
+    }
+
+    fn prepare(
+        self,
+        args: &Args,
+        work_dir: &Path,
+        profile: &DeviceProfile,
+    ) -> Result<KernelArtifacts> {
+        match self {
+            Self::Bundle(artifacts) => Ok(artifacts),
+            Self::Build {
+                kernel_tree,
+                build_dir,
+            } => prepare_kernel_artifacts(
+                args,
+                &kernel_tree,
+                build_dir.as_deref(),
+                work_dir,
+                profile,
+            ),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -246,7 +335,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let prepared = prepare(&args).await?;
+    let prepared = prepare_or_load(&args).await?;
     if args.no_boot {
         info!(boot_image = %prepared.boot_image.display(), "prepared kboop boot image");
         return Ok(());
@@ -263,18 +352,23 @@ async fn main() -> Result<()> {
     serve_runtime(&args, &prepared).await
 }
 
+async fn prepare_or_load(args: &Args) -> Result<PreparedKboop> {
+    if let Some(manifest) = &args.prepared {
+        return prepared::load(manifest);
+    }
+    prepare(args).await
+}
+
 async fn prepare(args: &Args) -> Result<PreparedKboop> {
-    let rootfs = canonical_file(&args.rootfs, "rootfs image")?;
+    let rootfs = canonical_file(
+        args.rootfs
+            .as_deref()
+            .context("--rootfs is required for preparation")?,
+        "rootfs image",
+    )?;
     ensure_aligned_file(&rootfs, DEFAULT_BLOCK_SIZE).context("validate rootfs image")?;
 
-    let kernel_tree = canonical_dir(&args.kernel_tree, "kernel tree")?;
-    ensure!(
-        kernel_tree.join("Makefile").is_file(),
-        "missing kernel Makefile"
-    );
-    let build_dir = resolve_build_dir(&kernel_tree, args.build_dir.as_deref())?;
-    let build_root = build_dir.as_deref().unwrap_or(kernel_tree.as_path());
-    let work_dir = resolve_work_dir(build_root, args.work_dir.as_deref())?;
+    let (kernel_source, work_dir) = KernelSource::resolve(args)?;
     fs::create_dir_all(&work_dir).with_context(|| format!("create {}", work_dir.display()))?;
     let modules_file_contexts = if let Some(path) = args.modules_file_contexts.as_deref() {
         Some(canonical_file(path, "modules SELinux file_contexts")?)
@@ -284,13 +378,7 @@ async fn prepare(args: &Args) -> Result<PreparedKboop> {
     let systemd_credentials = systemd_credentials_from_host(args.root_password.as_deref());
 
     let profile = load_device_profile(&args.device_profile)?;
-    let artifacts = prepare_kernel_artifacts(
-        args,
-        &kernel_tree,
-        build_dir.as_deref(),
-        &work_dir,
-        &profile,
-    )?;
+    let artifacts = kernel_source.prepare(args, &work_dir, &profile)?;
     let modules_image =
         build_modules_image(&work_dir, &artifacts, modules_file_contexts.as_deref())?;
     let init_binary = match args.init.as_deref() {
@@ -303,12 +391,21 @@ async fn prepare(args: &Args) -> Result<PreparedKboop> {
         &artifacts,
         &init_binary,
         &systemd_credentials,
+        if args.resident_root {
+            Some(ResidentRootConfig {
+                rootfs: image_identity(&rootfs)?,
+                modules: image_identity(&modules_image)?,
+                reserve_bytes: 768 * 1024 * 1024,
+            })
+        } else {
+            None
+        },
     )?;
     let boot_image = args
         .boot_image
         .clone()
         .unwrap_or_else(|| work_dir.join("boot.img"));
-    write_boot_image(&profile, &artifacts, initrd, &boot_image, &args.cmdline)?;
+    write_boot_image(&profile, &artifacts, initrd, &boot_image, args)?;
     Ok(PreparedKboop {
         rootfs,
         modules_image,
@@ -332,7 +429,13 @@ fn prepare_kernel_artifacts(
     let dtb_target = format!("{}.dtb", profile.devicetree_name.trim_start_matches('/'));
     let build_root = build_dir.unwrap_or(kernel_tree);
     let jobs = args.jobs.unwrap_or_else(parallel_jobs);
-    let config_changed = repair_kernel_config(kernel_tree, build_dir, &args.arch, args.serial)?;
+    let config_changed = repair_kernel_config(
+        kernel_tree,
+        build_dir,
+        &args.arch,
+        args.serial,
+        args.resident_root,
+    )?;
     let should_build = !args.no_build || config_changed;
     if config_changed && args.no_build {
         warn!("kernel .config was updated for kboop; ignoring --no-build for this run");
@@ -413,6 +516,7 @@ fn repair_kernel_config(
     build_dir: Option<&Path>,
     arch: &str,
     serial_enabled: bool,
+    resident_root: bool,
 ) -> Result<bool> {
     let build_root = build_dir.unwrap_or(kernel_tree);
     let config_path = build_root.join(".config");
@@ -423,6 +527,12 @@ fn repair_kernel_config(
 
     let config = read_kconfig(&config_path)?;
     let mut requirements = REQUIRED_KCONFIGS.to_vec();
+    if resident_root {
+        requirements.push(KconfigRequirement::enabled(
+            "BLK_DEV_LOOP",
+            "resident root mounts RAM images through loop devices",
+        ));
+    }
     if serial_enabled {
         requirements.extend_from_slice(SERIAL_KCONFIGS);
     }
@@ -786,6 +896,7 @@ fn build_initrd(
     artifacts: &KernelArtifacts,
     init_binary: &Path,
     systemd_credentials: &BTreeMap<String, String>,
+    resident_root: Option<ResidentRootConfig>,
 ) -> Result<Vec<u8>> {
     let (vendor, product) = profile_fastboot_vid_pid(profile)?;
     let mut config = InitConfig::new(&artifacts.release, vendor, product);
@@ -795,10 +906,19 @@ fn build_initrd(
     config.serial_enabled = args.serial;
     config.usb_serial = args.usb_serial.clone();
     config.systemd_credentials = systemd_credentials.clone();
+    config.resident_root = resident_root;
 
     let modules_root = artifacts.installed_modules.join(&artifacts.release);
     let metadata = read_module_metadata(&modules_root)?;
-    let module_plan = collect_early_module_plan(&metadata, args.serial, &args.early_modules);
+    let mut early_modules = args.early_modules.clone();
+    if args.resident_root {
+        ensure!(
+            metadata.paths.contains_key("loop") || metadata.builtin.contains("loop"),
+            "resident root requires loop in modules.dep or modules.builtin"
+        );
+        early_modules.push("loop".to_string());
+    }
+    let module_plan = collect_early_module_plan(&metadata, args.serial, &early_modules);
 
     let mut image = CpioImage::new();
     for dir in [
@@ -851,32 +971,77 @@ fn build_initrd(
 fn write_boot_image(
     profile: &DeviceProfile,
     artifacts: &KernelArtifacts,
-    initrd: Vec<u8>,
+    mut initrd: Vec<u8>,
     output: &Path,
-    cmdline: &[String],
+    args: &Args,
 ) -> Result<()> {
-    let kernel_cmdline_append = cmdline
+    let kernel_cmdline_append = args
+        .cmdline
         .iter()
         .map(String::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    let kernel_image = fs::read(&artifacts.image)
+    let abl_exorcist = read_abl_exorcist(args.abl_exorcist.as_deref())?;
+    let mut kernel_image = fs::read(&artifacts.image)
         .with_context(|| format!("read kernel image {}", artifacts.image.display()))?;
     let dtb = fs::read(&artifacts.dtb)
         .with_context(|| format!("read dtb {}", artifacts.dtb.display()))?;
-    let boot_image = BootImageBuilder::new(
+    if let Some(shim) = abl_exorcist.as_deref() {
+        match args.abl_exorcist_mode {
+            AblExorcistMode::Kernel => {
+                kernel_image = wrap_kernel_with_abl_exorcist(&kernel_image, shim)?;
+            }
+            AblExorcistMode::Ramdisk => {
+                let raw_kernel = abl_exorcist_assembler::canonicalize_kernel(&kernel_image)
+                    .map_err(|err| anyhow!("decode kernel for abl-exorcist ramdisk: {err}"))?;
+                initrd = abl_exorcist_assembler::assemble_ramdisk(&raw_kernel, &initrd)
+                    .map_err(|err| anyhow!("assemble abl-exorcist ramdisk: {err}"))?;
+                kernel_image = gzip_bytes(shim)?;
+            }
+        }
+    }
+
+    let mut bootimg_cmdline = join_cmdline(
+        profile
+            .boot
+            .fastboot_boot
+            .android_bootimg
+            .cmdline_append
+            .as_deref(),
+        Some(kernel_cmdline_append.as_str()),
+    );
+    if abl_exorcist.is_some() {
+        bootimg_cmdline = wrap_abl_exorcist_cmdline(&bootimg_cmdline);
+    }
+
+    if profile
+        .boot
+        .fastboot_boot
+        .android_bootimg
+        .kernel
+        .encoding
+        .append_dtb()
+    {
+        kernel_image.extend_from_slice(&dtb);
+    }
+
+    let mut boot_image = build_android_bootimg(
         profile,
-        BootImageComponents {
-            kernel_image,
-            initrd,
-            dtb,
-            kernel_cmdline_append,
-        },
+        &kernel_image,
+        &initrd,
+        Some(&dtb),
+        &bootimg_cmdline,
     )
-    .build()
     .map_err(|err| anyhow!(err.to_string()))?;
+    if let Some(offset) = args.ramdisk_offset {
+        override_ramdisk_offset(
+            &mut boot_image,
+            profile.boot.fastboot_boot.android_bootimg.base.unwrap_or(0),
+            offset,
+        )?;
+    }
 
     if let Some(parent) = output
         .parent()
@@ -885,6 +1050,81 @@ fn write_boot_image(
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     fs::write(output, boot_image).with_context(|| format!("write boot image {}", output.display()))
+}
+
+fn parse_address_offset(value: &str) -> std::result::Result<u64, String> {
+    if let Some(hex) = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+    } else {
+        value.parse()
+    }
+    .map_err(|err| format!("invalid address offset {value:?}: {err}"))
+}
+
+fn override_ramdisk_offset(image: &mut [u8], base: u64, offset: u64) -> Result<()> {
+    ensure!(
+        image.len() >= 1632 && &image[..8] == b"ANDROID!",
+        "ramdisk offset override requires an Android boot image"
+    );
+    let version = u32::from_le_bytes(image[40..44].try_into().unwrap());
+    ensure!(
+        version <= 2,
+        "ramdisk offset override only supports Android v0-v2"
+    );
+    let address = base
+        .checked_add(offset)
+        .and_then(|value| u32::try_from(value).ok())
+        .context("Android ramdisk address overflows u32")?;
+    // Android boot header v0-v2 has ramdisk_addr at byte 20. The pinned
+    // fastboop schema predates configurable ramdisk offsets.
+    image[20..24].copy_from_slice(&address.to_le_bytes());
+    Ok(())
+}
+
+fn read_abl_exorcist(path: Option<&Path>) -> Result<Option<Vec<u8>>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let data =
+        fs::read(path).with_context(|| format!("read abl-exorcist shim {}", path.display()))?;
+    ensure!(
+        !data.is_empty(),
+        "abl-exorcist shim is empty: {}",
+        path.display()
+    );
+    Ok(Some(data))
+}
+
+fn wrap_kernel_with_abl_exorcist(kernel_image: &[u8], shim: &[u8]) -> Result<Vec<u8>> {
+    let mut decoder = flate2::read::GzDecoder::new(kernel_image);
+    let mut raw_kernel = Vec::new();
+    decoder
+        .read_to_end(&mut raw_kernel)
+        .context("decompress kernel Image.gz for abl-exorcist")?;
+    let assembled = abl_exorcist_assembler::assemble(&raw_kernel, shim)
+        .map_err(|err| anyhow!("assemble abl-exorcist kernel: {err}"))?;
+
+    gzip_bytes(&assembled)
+}
+
+fn gzip_bytes(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder
+        .write_all(bytes)
+        .context("compress abl-exorcist kernel Image.gz")?;
+    encoder.finish().context("finish abl-exorcist kernel gzip")
+}
+
+fn wrap_abl_exorcist_cmdline(cmdline: &str) -> String {
+    let cmdline = cmdline.trim();
+    if cmdline.is_empty() {
+        "<S> <E>".to_string()
+    } else {
+        format!("<S> {cmdline} <E>")
+    }
 }
 
 fn systemd_credentials_from_host(root_password: Option<&str>) -> BTreeMap<String, String> {
@@ -1001,10 +1241,90 @@ async fn fastboot_boot(profile: &DeviceProfile, boot_image: &Path, wait: Duratio
     let boot_image =
         fs::read(boot_image).with_context(|| format!("read {}", boot_image.display()))?;
     let mut fastboot = wait_for_fastboot_device(profile, wait).await?;
-    FastbootBoot::new(&boot_image)
-        .run(&mut fastboot)
+    fastboot_download(&mut fastboot, &boot_image)
+        .await
+        .map_err(|err| anyhow!("fastboot handoff failed: {err}"))?;
+    fastboot_boot_command(&mut fastboot)
         .await
         .map_err(|err| anyhow!("fastboot handoff failed: {err}"))
+}
+
+async fn fastboot_download<F: FastbootWire>(
+    fastboot: &mut F,
+    data: &[u8],
+) -> std::result::Result<(), FastbootProtocolError<F::Error>> {
+    if data.len() > u32::MAX as usize {
+        return Err(FastbootProtocolError::DownloadTooLarge(data.len()));
+    }
+    debug!(bytes = data.len(), "fastboot download send");
+    let response = fastboot
+        .send_command(&format!("download:{:08x}", data.len()))
+        .await
+        .map_err(FastbootProtocolError::Transport)?;
+    let response = read_after_intermediate_fastboot_responses(fastboot, response).await?;
+    expect_fastboot_data(response)?;
+    for chunk in data.chunks(FASTBOOT_DOWNLOAD_CHUNK_BYTES) {
+        fastboot
+            .send_data(chunk)
+            .await
+            .map_err(FastbootProtocolError::Transport)?;
+    }
+    let response = fastboot
+        .read_response()
+        .await
+        .map_err(FastbootProtocolError::Transport)?;
+    let response = read_after_intermediate_fastboot_responses(fastboot, response).await?;
+    let _ = expect_fastboot_okay(response)?;
+    Ok(())
+}
+
+async fn fastboot_boot_command<F: FastbootWire>(
+    fastboot: &mut F,
+) -> std::result::Result<(), FastbootProtocolError<F::Error>> {
+    let response = fastboot
+        .send_command("boot")
+        .await
+        .map_err(FastbootProtocolError::Transport)?;
+    let response = read_after_intermediate_fastboot_responses(fastboot, response).await?;
+    let _ = expect_fastboot_okay(response)?;
+    Ok(())
+}
+
+async fn read_after_intermediate_fastboot_responses<F: FastbootWire>(
+    fastboot: &mut F,
+    mut response: Response,
+) -> std::result::Result<Response, FastbootProtocolError<F::Error>> {
+    loop {
+        match response.status.as_str() {
+            "INFO" => debug!(payload = %response.payload.as_str(), "fastboot info"),
+            "TEXT" => debug!(payload = %response.payload.as_str(), "fastboot text"),
+            _ => return Ok(response),
+        }
+        response = fastboot
+            .read_response()
+            .await
+            .map_err(FastbootProtocolError::Transport)?;
+    }
+}
+
+fn expect_fastboot_okay<E>(
+    response: Response,
+) -> std::result::Result<String, FastbootProtocolError<E>> {
+    match response.status.as_str() {
+        "OKAY" => Ok(response.payload),
+        "FAIL" => Err(FastbootProtocolError::Fail(response.payload)),
+        other => Err(FastbootProtocolError::UnexpectedStatus(other.to_string())),
+    }
+}
+
+fn expect_fastboot_data<E>(
+    response: Response,
+) -> std::result::Result<(), FastbootProtocolError<E>> {
+    match response.status.as_str() {
+        "DATA" => Ok(()),
+        "FAIL" => Err(FastbootProtocolError::Fail(response.payload)),
+        other => Err(FastbootProtocolError::UnexpectedStatus(other.to_string())),
+    }
 }
 
 async fn wait_for_fastboot_device(profile: &DeviceProfile, wait: Duration) -> Result<FastbootRusb> {
@@ -1780,6 +2100,74 @@ fn parent_paths(path: &str) -> impl Iterator<Item = &str> {
 mod tests {
     use super::*;
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct MockFastbootError;
+
+    struct MockFastbootWire {
+        command_responses: Vec<Response>,
+        read_responses: Vec<Response>,
+        sent_commands: Vec<String>,
+        sent_data: Vec<Vec<u8>>,
+    }
+
+    impl MockFastbootWire {
+        fn new(command_responses: Vec<Response>, read_responses: Vec<Response>) -> Self {
+            Self {
+                command_responses,
+                read_responses,
+                sent_commands: Vec::new(),
+                sent_data: Vec::new(),
+            }
+        }
+
+        fn command_response(&mut self) -> Response {
+            assert!(!self.command_responses.is_empty());
+            self.command_responses.remove(0)
+        }
+
+        fn next_read_response(&mut self) -> Response {
+            assert!(!self.read_responses.is_empty());
+            self.read_responses.remove(0)
+        }
+    }
+
+    impl FastbootWire for MockFastbootWire {
+        type Error = MockFastbootError;
+        type SendCommandFuture<'a>
+            = std::future::Ready<std::result::Result<Response, Self::Error>>
+        where
+            Self: 'a;
+        type SendDataFuture<'a>
+            = std::future::Ready<std::result::Result<(), Self::Error>>
+        where
+            Self: 'a;
+        type ReadResponseFuture<'a>
+            = std::future::Ready<std::result::Result<Response, Self::Error>>
+        where
+            Self: 'a;
+
+        fn send_command<'a>(&'a mut self, cmd: &'a str) -> Self::SendCommandFuture<'a> {
+            self.sent_commands.push(cmd.to_string());
+            std::future::ready(Ok(self.command_response()))
+        }
+
+        fn send_data<'a>(&'a mut self, data: &'a [u8]) -> Self::SendDataFuture<'a> {
+            self.sent_data.push(data.to_vec());
+            std::future::ready(Ok(()))
+        }
+
+        fn read_response<'a>(&'a mut self) -> Self::ReadResponseFuture<'a> {
+            std::future::ready(Ok(self.next_read_response()))
+        }
+    }
+
+    fn fastboot_response(status: &str, payload: &str) -> Response {
+        Response {
+            status: status.to_string(),
+            payload: payload.to_string(),
+        }
+    }
+
     #[test]
     fn additional_early_modules_include_dependencies_first() {
         let mut metadata = ModuleMetadata {
@@ -1836,4 +2224,191 @@ mod tests {
             ["/etc/selinux/targeted/contexts/files/file_contexts".to_string()]
         );
     }
+
+    #[test]
+    fn wraps_abl_exorcist_cmdline_markers() {
+        assert_eq!(
+            wrap_abl_exorcist_cmdline("quiet foo=bar"),
+            "<S> quiet foo=bar <E>"
+        );
+        assert_eq!(wrap_abl_exorcist_cmdline("   "), "<S> <E>");
+    }
+
+    #[test]
+    fn abl_exorcist_ramdisk_mode_requires_shim() {
+        assert!(
+            Args::try_parse_from([
+                "kboop",
+                "--rootfs",
+                "root.ero",
+                "--abl-exorcist-mode",
+                "ramdisk"
+            ])
+            .is_err()
+        );
+        assert!(Args::try_parse_from(["kboop", "--rootfs", "root.ero"]).is_ok());
+    }
+
+    #[test]
+    fn ramdisk_offset_checks_version_base_and_overflow() {
+        assert_eq!(parse_address_offset("0x04000000").unwrap(), 0x04000000);
+        assert_eq!(parse_address_offset("67108864").unwrap(), 0x04000000);
+        assert!(parse_address_offset("-1").is_err());
+        let mut image = vec![0u8; 4096];
+        image[..8].copy_from_slice(b"ANDROID!");
+        for version in 0..=2u32 {
+            image[40..44].copy_from_slice(&version.to_le_bytes());
+            override_ramdisk_offset(&mut image, 0x10000000, 0x04000000).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(image[20..24].try_into().unwrap()),
+                0x14000000
+            );
+        }
+        assert!(override_ramdisk_offset(&mut image, u32::MAX as u64, 1).is_err());
+        assert!(override_ramdisk_offset(&mut image, u64::MAX, 1).is_err());
+        image[40..44].copy_from_slice(&3u32.to_le_bytes());
+        assert!(override_ramdisk_offset(&mut image, 0, 1).is_err());
+        assert!(override_ramdisk_offset(&mut [], 0, 1).is_err());
+    }
+
+    #[test]
+    fn abl_exorcist_ramdisk_v2_places_shim_kernel_container_and_separate_dtb() {
+        let directory = env::temp_dir().join(format!("kboop-ablx-test-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let mut raw_kernel = vec![0u8; 256];
+        raw_kernel[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        raw_kernel[56..60].copy_from_slice(b"ARM\x64");
+        let image_path = directory.join("Image.gz");
+        fs::write(&image_path, gzip_bytes(&raw_kernel).unwrap()).unwrap();
+        let shim = b"raw arm64 shim bytes";
+        let shim_path = directory.join("ablx.Image");
+        fs::write(&shim_path, shim).unwrap();
+        let dtb = b"test DTB";
+        let dtb_path = directory.join("device.dtb");
+        fs::write(&dtb_path, dtb).unwrap();
+        let profile: DeviceProfile = serde_json::from_value(serde_json::json!({
+            "id": "sargo-test", "devicetree_name": "qcom/sdm670-google-sargo",
+            "match": [], "probe": [],
+            "boot": {"fastboot_boot": {"android_bootimg": {
+                "header_version": 2, "page_size": 4096,
+                "kernel": {"encoding": "image.gz"}
+            }}}
+        }))
+        .unwrap();
+        let artifacts = KernelArtifacts {
+            image: image_path,
+            dtb: dtb_path,
+            release: "6.1-test".to_owned(),
+            installed_modules: directory.join("unused"),
+        };
+        let initrd = b"real initramfs";
+        let output = directory.join("boot.img");
+        let args = Args::try_parse_from([
+            "kboop",
+            "--rootfs",
+            "unused.ero",
+            "--cmdline",
+            "console=ttyMSM0",
+            "--abl-exorcist",
+            shim_path.to_str().unwrap(),
+            "--abl-exorcist-mode",
+            "ramdisk",
+            "--ramdisk-offset",
+            "0x04000000",
+        ])
+        .unwrap();
+        write_boot_image(&profile, &artifacts, initrd.to_vec(), &output, &args).unwrap();
+        let image = fs::read(output).unwrap();
+        let u32_at =
+            |offset| u32::from_le_bytes(image[offset..offset + 4].try_into().unwrap()) as usize;
+        let kernel_size = u32_at(8);
+        let ramdisk_size = u32_at(16);
+        assert_eq!(&image[..8], b"ANDROID!");
+        assert_eq!(u32_at(40), 2);
+        assert_eq!(u32_at(20), 0x04000000);
+        assert_eq!(u32_at(1648), dtb.len());
+        let page = 4096usize;
+        let ramdisk_offset = page + kernel_size.div_ceil(page) * page;
+        let dtb_offset = ramdisk_offset + ramdisk_size.div_ceil(page) * page;
+        let mut decoded_shim = Vec::new();
+        flate2::read::GzDecoder::new(&image[page..page + kernel_size])
+            .read_to_end(&mut decoded_shim)
+            .unwrap();
+        assert_eq!(decoded_shim, shim);
+        let container = &image[ramdisk_offset..ramdisk_offset + ramdisk_size];
+        assert_eq!(&container[..8], b"ABLXRD1\0");
+        let u64_at =
+            |offset| u64::from_le_bytes(container[offset..offset + 8].try_into().unwrap()) as usize;
+        assert_eq!(u64_at(32), raw_kernel.len());
+        assert_eq!(u64_at(56), initrd.len());
+        assert_eq!(&container[u64_at(48)..u64_at(48) + initrd.len()], initrd);
+        assert_eq!(&image[dtb_offset..dtb_offset + dtb.len()], dtb);
+        assert!(
+            image
+                .windows(b"<S> console=ttyMSM0 <E>".len())
+                .any(|bytes| bytes == b"<S> console=ttyMSM0 <E>")
+        );
+    }
+
+    #[tokio::test]
+    async fn fastboot_boot_skips_intermediate_info_and_text_before_okay() {
+        let mut wire = MockFastbootWire::new(
+            vec![fastboot_response("INFO", "bootloader warning")],
+            vec![
+                fastboot_response("TEXT", "continuing"),
+                fastboot_response("OKAY", ""),
+            ],
+        );
+
+        fastboot_boot_command(&mut wire).await.unwrap();
+
+        assert_eq!(wire.sent_commands, ["boot".to_string()]);
+        assert!(wire.sent_data.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fastboot_download_skips_intermediate_responses() {
+        let data = b"payload";
+        let mut wire = MockFastbootWire::new(
+            vec![fastboot_response("INFO", "preparing download")],
+            vec![
+                fastboot_response("DATA", "00000007"),
+                fastboot_response("INFO", "writing image"),
+                fastboot_response("OKAY", ""),
+            ],
+        );
+
+        fastboot_download(&mut wire, data).await.unwrap();
+
+        assert_eq!(wire.sent_commands, ["download:00000007".to_string()]);
+        assert_eq!(wire.sent_data, [data.to_vec()]);
+    }
+}
+
+fn image_identity(path: &Path) -> Result<ImageIdentity> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0; 1024 * 1024];
+    let mut size_bytes = 0;
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+        size_bytes += count as u64;
+    }
+    Ok(ImageIdentity {
+        size_bytes,
+        sha256: format!("{:x}", hash.finalize()),
+    })
 }

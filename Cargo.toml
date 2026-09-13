@@ -12,6 +12,7 @@ edition = "2024"
 license = "GPL-3.0-only"
 
 [workspace.dependencies]
+abl-exorcist-assembler = { git = "https://github.com/samcday/abl-exorcist", rev = "dca5beb10f8c49fb361ca3fb834843686ff5fb54" }
 anyhow = "1.0.100"
 clap = { version = "4.5.21", features = ["derive", "env"] }
 gibblox-core = { git = "https://github.com/samcday/gibblox.git", rev = "777a8781547a6d1941e880022a61feb1f4ea5dfe" }
